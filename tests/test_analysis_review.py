@@ -661,6 +661,29 @@ def load_ai_review():
     return mod
 
 
+def read_request(conn):
+    """Read one whole HTTP request: headers, then Content-Length bytes of body. urllib sends the body in a
+    separate write, so a single recv can leave it unread, and on Windows closing a socket with unread data
+    sends a reset that discards the reply the client hasn't read yet (WinError 10054)."""
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return
+        data += chunk
+    head, _, body = data.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"content-length":
+            length = int(value)
+    while len(body) < length:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return
+        body += chunk
+
+
 class TrickleServer:
     """A local HTTP server that sends headers, then one byte at a time without a newline, for ever:
     each recv gets data well within the socket timeout, so only the deadline can end the read."""
@@ -675,7 +698,7 @@ class TrickleServer:
     def serve(self):
         conn, _ = self.sock.accept()
         with conn:
-            conn.recv(65536)
+            read_request(conn)
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
                          b'data: {"choices": [{"delta": {"content": "')
             try:
@@ -728,8 +751,16 @@ class OneShotServer:
     def serve(self):
         conn, _ = self.sock.accept()
         with conn:
-            conn.recv(65536)
+            read_request(conn)
             conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n" + self.body)
+            # Half-close, then wait for the client to close its end, so the reply is never cut off by a reset.
+            conn.shutdown(socket.SHUT_WR)
+            conn.settimeout(5)
+            try:
+                while conn.recv(65536):
+                    pass
+            except OSError:
+                pass
 
     def close(self):
         self.sock.close()
