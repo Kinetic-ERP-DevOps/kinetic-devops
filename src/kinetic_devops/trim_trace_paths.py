@@ -273,6 +273,7 @@ class Stats:
     removed: int = 0
     visited: int = 0
     normalized: int = 0
+    keys_not_normalized: int = 0
     sampled_lists: int = 0
     sampled_items: int = 0
     sampled_paths: list[tuple[str, int, int]] | None = None
@@ -651,7 +652,13 @@ def normalize_trace_string(value: str) -> str:
     return normalized
 
 
-def normalize_placeholder_repeats(node: Any, path: str, stats: Stats) -> Any:
+def normalize_placeholder_repeats(node: Any, path: str, stats: Stats, normalize_keys: bool = True) -> Any:
+    """Normalize sensitive text in string values and, unless normalize_keys is False, in dict keys.
+
+    With normalize_keys=False (sensitive-values mode) keys are kept verbatim, since renaming a key
+    changes structure and can collapse two keys into one; keys that would have changed are only
+    counted in stats.keys_not_normalized.
+    """
     if isinstance(node, str):
         normalized = normalize_trace_string(node)
         if normalized != node:
@@ -663,13 +670,20 @@ def normalize_placeholder_repeats(node: Any, path: str, stats: Stats) -> Any:
         for key, value in node.items():
             normalized_key = normalize_trace_string(key) if isinstance(key, str) else key
             if normalized_key != key:
-                stats.normalized += 1
+                if normalize_keys:
+                    stats.normalized += 1
+                else:
+                    stats.keys_not_normalized += 1
+                    normalized_key = key
             child_path = f"{path}.{normalized_key}" if path else str(normalized_key)
-            out[normalized_key] = normalize_placeholder_repeats(value, child_path, stats)
+            out[normalized_key] = normalize_placeholder_repeats(value, child_path, stats, normalize_keys)
         return out
 
     if isinstance(node, list):
-        return [normalize_placeholder_repeats(value, f"{path}[{idx}]", stats) for idx, value in enumerate(node)]
+        return [
+            normalize_placeholder_repeats(value, f"{path}[{idx}]", stats, normalize_keys)
+            for idx, value in enumerate(node)
+        ]
 
     return node
 
@@ -957,17 +971,34 @@ def normalize_context_identity_fields_in_text(text: str) -> str:
     return out
 
 
+def _redact_scalar(value: Any, replacement: str, stats: Stats) -> str:
+    if value != replacement:
+        stats.normalized += 1
+    return replacement
+
+
 def redact_values_by_key(node: Any, stats: Stats) -> Any:
+    """Replace values of known sensitive keys with placeholders, without changing structure.
+
+    A scalar under a matching key is replaced. An object under a matching key is not flattened:
+    its own keys are redacted by the same rules. A list under a matching key (e.g. PlantList)
+    has each scalar element replaced and each container element recursed.
+    """
     if isinstance(node, dict):
         out: dict[str, Any] = {}
         for key, value in node.items():
             replacement = DEFAULT_VALUE_REDACTION_BY_KEY.get(key)
-            if replacement is not None:
-                if value != replacement:
-                    stats.normalized += 1
-                out[key] = replacement
-            else:
+            if replacement is None or isinstance(value, dict):
                 out[key] = redact_values_by_key(value, stats)
+            elif isinstance(value, list):
+                out[key] = [
+                    redact_values_by_key(item, stats)
+                    if isinstance(item, (dict, list))
+                    else _redact_scalar(item, replacement, stats)
+                    for item in value
+                ]
+            else:
+                out[key] = _redact_scalar(value, replacement, stats)
         return out
 
     if isinstance(node, list):
@@ -1610,7 +1641,9 @@ def process_file(
         ),
     )
     trimmed = trim_node(data, "", drop_patterns, drop_keys, stats)
-    trimmed = normalize_placeholder_repeats(trimmed, "", stats)
+    trimmed = normalize_placeholder_repeats(
+        trimmed, "", stats, normalize_keys=redact_mode != "sensitive-values"
+    )
     trimmed = compact_stringified_call_context(trimmed, "", stats)
     trimmed = redact_values_by_key(trimmed, stats)
     if redact_mode != "sensitive-values" and strip_empty_call_context:
@@ -1688,6 +1721,9 @@ def process_file(
     )
     if structure_note:
         summary += f" | {structure_note}"
+    if stats.keys_not_normalized:
+        # Count only: the keys themselves may hold the sensitive text.
+        summary += f" | keys-not-normalized={stats.keys_not_normalized} (key text may still be sensitive)"
     if sample_size > 0:
         summary += f" | sampled={stats.sampled_lists} lists / {stats.sampled_items} items (first {sample_size})"
         if sample_include_patterns:

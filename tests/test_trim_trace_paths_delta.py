@@ -252,6 +252,64 @@ class TestTrimTracePathsDelta(unittest.TestCase):
             self.assertEqual(out["rows"][0], {"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}", "keep": 1})
             self.assertEqual(out["rows"][1], {"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}", "keep": 2})
 
+    def test_sensitive_values_mode_keeps_keys_verbatim(self):
+        # Keys that the value normalizer would rewrite (e.g. an email) must not be renamed in
+        # sensitive-values mode: a renamed key is a structure change, and two keys can collapse into one.
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(
+                temp_dir,
+                {
+                    "paths": {
+                        "/{Company}/Rows": {"get": "a"},
+                        "/{COMPANY}/Rows": {"get": "b"},
+                        "someone@example.com": "owner",
+                    },
+                    "note": "contact someone@example.com",
+                },
+            )
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            self.assertIn("keys-not-normalized=1", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(out["paths"]), {"/{Company}/Rows", "/{COMPANY}/Rows", "someone@example.com"})
+            self.assertEqual(out["note"], "contact {EMAIL}")
+
+    def test_redaction_key_with_container_value_recurses_instead_of_replacing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(
+                temp_dir,
+                {
+                    "User": {"UserID": "fakeuser", "Name": "Fake Person", "Active": True},
+                    "PlantList": ["00", "01"],
+                    "Company": [{"Company": "ZZTEST", "Plant": "00"}],
+                    "Name": "Fake Person",
+                },
+            )
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            self.assertEqual(out["User"], {"UserID": "{UserID}", "Name": "{Name}", "Active": True})
+            self.assertEqual(out["PlantList"], ["{PLANT_LIST}", "{PLANT_LIST}"])
+            self.assertEqual(out["Company"], [{"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}"}])
+            self.assertEqual(out["Name"], "{Name}")
+
+    def test_aggressive_mode_still_normalizes_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, {"someone@example.com": "owner"})
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta")
+
+            self.assertTrue(ok, msg)
+            self.assertNotIn("keys-not-normalized", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            self.assertEqual(out, {"{EMAIL}": "owner"})
+
     @staticmethod
     def _call(method, idx):
         return {"name": f"{method}-{idx}", "timestamp": "t", "children": [],
