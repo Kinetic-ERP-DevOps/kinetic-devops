@@ -211,15 +211,19 @@ VALUE_REDACTION_BY_KEY_CI: dict[str, str] = {
     "dcduserid": "{USERNAME}",
     "lastupdatedby": "{USERNAME}",
     "workstationid": "{WORKSTATION_ID}",
+    "tenantid": "{TENANT_ID}",
+    # Feature-flag/rollout targets name users, teams or companies.
+    "target": "{TARGET}",
 }
 
 # Identity values seen anywhere in a trace are also replaced everywhere else they occur (GenXData Key1,
-# OData $filter text, feature-flag targets...). Collected per file from these keys before redaction.
+# OData $filter text, feature-flag targets, IdP URLs...). Collected per file from these keys before redaction.
 _USERNAME_SOURCE_KEYS = {
     "currentuserid", "userid", "username", "user", "createdby", "changedby", "dcduserid",
     "entryperson", "lastupdatedby",
 }
 _EMPLOYEE_SOURCE_KEYS = {"employeenum", "employeeid", "empid", "ipempid"}
+_TENANT_SOURCE_KEYS = {"tenantid"}
 _CONTEXT_USER_RE = re.compile(r'"CurrentUserId"\s*:\s*"([^"{}]+)"')
 _PLACEHOLDER_ONLY_RE = re.compile(r"^\{[A-Za-z_]+\}$")
 # Set by process_file for the file being processed; applied by normalize_trace_string.
@@ -227,9 +231,10 @@ _TRACE_IDENTITY_SUBS: list[tuple[re.Pattern, str]] = []
 
 
 def collect_trace_identities(node: Any) -> list[tuple[re.Pattern, str]]:
-    """Return (pattern, placeholder) pairs for usernames/employee ids found in this trace."""
+    """Return (pattern, placeholder) pairs for usernames/employee ids/tenant ids found in this trace."""
     users: set[str] = set()
     employees: set[str] = set()
+    tenants: set[str] = set()
 
     def add(bucket: set[str], value: Any) -> None:
         text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
@@ -244,6 +249,8 @@ def collect_trace_identities(node: Any) -> list[tuple[re.Pattern, str]]:
                     add(users, v)
                 elif lk in _EMPLOYEE_SOURCE_KEYS and not isinstance(v, (dict, list)):
                     add(employees, v)
+                elif lk in _TENANT_SOURCE_KEYS and not isinstance(v, (dict, list)):
+                    add(tenants, v)
                 walk(v)
         elif isinstance(o, list):
             for v in o:
@@ -260,6 +267,9 @@ def collect_trace_identities(node: Any) -> list[tuple[re.Pattern, str]]:
     if employees:
         alt = "|".join(re.escape(e) for e in sorted(employees, key=len, reverse=True))
         subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])"), "{EMPLOYEE_ID}"))
+    if tenants:   # GUIDs or numbers: case-insensitive, whole token
+        alt = "|".join(re.escape(t) for t in sorted(tenants, key=len, reverse=True))
+        subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])", re.IGNORECASE), "{TENANT_ID}"))
     return subs
 
 # Built-in path presets tuned for Kinetic/Epicor trace payloads.

@@ -303,6 +303,38 @@ class TestTrimTracePathsDelta(unittest.TestCase):
             self.assertIn("{EMPLOYEE_ID}", call["request"]["url"])
             self.assertIn("{USERNAME}", call["request"]["headers"]["contextheader"])
 
+    def test_tenant_id_and_target_are_redacted_by_default(self):
+        tenant = "a1b2c3d4-0000-1111-2222-333344445555"
+        trace = {
+            "TenantID": tenant,
+            "session": {"tenantId": tenant, "idp": f"https://idp.example/tid/{tenant}/connect/token"},
+            "featureFlags": [
+                {"name": "NewShell", "target": "zz-team-west", "enabled": True},
+                {"name": "Grid", "target": ["zzuser", "zzother"]},
+                {"name": "Dash", "Target": {"UserID": "zzuser", "kind": "user"}},
+            ],
+            "note": "tenant mentioned again: " + tenant.upper(),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, trace)
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            text = (temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8")
+            self.assertNotIn("a1b2c3d4", text.lower())
+            self.assertNotIn("zz-team-west", text)
+            out = json.loads(text)
+            self.assertEqual(out["TenantID"], "{TENANT_ID}")
+            self.assertEqual(out["session"]["tenantId"], "{TENANT_ID}")
+            self.assertEqual(out["session"]["idp"], "https://idp.example/tid/{TENANT_ID}/connect/token")
+            self.assertEqual(out["note"], "tenant mentioned again: {TENANT_ID}")
+            flags = out["featureFlags"]
+            self.assertEqual(flags[0], {"name": "NewShell", "target": "{TARGET}", "enabled": True})
+            self.assertEqual(flags[1]["target"], ["{TARGET}", "{TARGET}"])
+            # An object under "target" keeps its shape; its own keys follow the usual rules.
+            self.assertEqual(flags[2]["Target"], {"UserID": "{UserID}", "kind": "user"})
+
     def test_sensitive_values_mode_keeps_keys_verbatim(self):
         # Keys that the value normalizer would rewrite (e.g. an email) must not be renamed in
         # sensitive-values mode: a renamed key is a structure change, and two keys can collapse into one.
