@@ -10,7 +10,20 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from kinetic_devops.auth import KineticConfigManager, SessionResolutionError
+from kinetic_devops import auth as auth_mod
+from kinetic_devops.auth import (
+    REUSE_ALWAYS,
+    REUSE_ASK,
+    REUSE_NEVER,
+    SESSION_ACTIVE,
+    SESSION_EXPIRED,
+    SESSION_MISSING,
+    SESSION_RENEWABLE,
+    SESSION_UNKNOWN,
+    KineticConfigManager,
+    SessionResolutionError,
+    reuse_policy,
+)
 
 
 def _bare_manager() -> KineticConfigManager:
@@ -22,19 +35,25 @@ def _bare_manager() -> KineticConfigManager:
 class TestGetActiveConfigScoping(unittest.TestCase):
     def setUp(self) -> None:
         os.environ.pop("KIN_USER", None)
+        os.environ.pop("KIN_REUSE", None)
         # Default both streams to non-interactive so the "fails closed"
         # tests exercise that branch regardless of whether this suite
         # happens to run attached to a real terminal. The two interactive
         # tests override these explicitly within their own `with` blocks.
         self._stdin_isatty_patch = patch.object(sys.stdin, "isatty", return_value=False)
         self._stdout_isatty_patch = patch.object(sys.stdout, "isatty", return_value=False)
+        # Every recorded session counts as usable here (never reads the real keyring); expired sessions are
+        # covered by TestReuseAndExpiredSessions.
+        self._state_patch = patch.object(KineticConfigManager, "_session_state", return_value=SESSION_ACTIVE)
         self._stdin_isatty_patch.start()
         self._stdout_isatty_patch.start()
+        self._state_patch.start()
 
     def tearDown(self) -> None:
         os.environ.pop("KIN_USER", None)
         self._stdin_isatty_patch.stop()
         self._stdout_isatty_patch.stop()
+        self._state_patch.stop()
 
     def test_explicit_env_single_session_resolves_without_prompting(self):
         mgr = _bare_manager()
@@ -233,6 +252,322 @@ class TestGetActiveConfigScoping(unittest.TestCase):
 
         mock_prompt.assert_called_once()
         self.assertEqual(result, ("https://fallback.example",))
+
+
+def _tty(on: bool):
+    """Patch both streams' isatty (a terminal needs both, as in auth._has_terminal)."""
+    return _Both(patch.object(sys.stdin, "isatty", return_value=on), patch.object(sys.stdout, "isatty", return_value=on))
+
+
+class _Both:
+    def __init__(self, *patches):
+        self.patches = patches
+
+    def __enter__(self):
+        for p in self.patches:
+            p.start()
+
+    def __exit__(self, *exc):
+        for p in reversed(self.patches):
+            p.stop()
+
+
+def _states(mapping):
+    """_session_state stand-in (patched on the class): state by user ID, default active."""
+    return lambda self, env, cfg, user: mapping.get(user, SESSION_ACTIVE)
+
+
+class TestReuseAndExpiredSessions(unittest.TestCase):
+    """KIN_REUSE (unset = ask in a terminal, 1 = always, 0 = never) and expired sessions being skipped/pruned."""
+
+    PROD = {"prod": {"url": "https://prod.example", "api_key": "key", "companies": "ACME", "sessions": ["alice"]}}
+
+    def setUp(self) -> None:
+        for var in ("KIN_USER", "KIN_REUSE"):
+            os.environ.pop(var, None)
+
+    def tearDown(self) -> None:
+        for var in ("KIN_USER", "KIN_REUSE"):
+            os.environ.pop(var, None)
+
+    # --- reuse_policy ---------------------------------------------------------------------------------------
+
+    def test_reuse_policy_values(self):
+        for value, expected in ((None, REUSE_ASK), ("", REUSE_ASK), ("1", REUSE_ALWAYS), (" 0 ", REUSE_NEVER)):
+            if value is None:
+                os.environ.pop("KIN_REUSE", None)
+            else:
+                os.environ["KIN_REUSE"] = value
+            self.assertEqual(reuse_policy(), expected, value)
+
+    def test_reuse_policy_rejects_other_values_with_a_warning(self):
+        for value in ("true", "yes", "2", "false"):
+            os.environ["KIN_REUSE"] = value
+            with patch.object(sys, "stderr") as err:
+                self.assertEqual(reuse_policy(), REUSE_ASK, value)
+            self.assertIn("KIN_REUSE must be 0 or 1", "".join(c.args[0] for c in err.write.call_args_list))
+
+    # --- named environment, one session (use prod) ----------------------------------------------------------
+
+    def _resolve_prod(self, states=None, answers=(), tty=True, context="prod"):
+        mgr = _bare_manager()
+        servers = {k: dict(v) for k, v in self.PROD.items()}
+        with patch.object(mgr, "_get_server_dict", return_value=servers), \
+             patch.object(KineticConfigManager, "_session_state", _states(states or {})), \
+             patch.object(mgr, "_get_token_key", return_value="slot") as token_key, \
+             patch.object(mgr, "_get_token_meta", return_value={"_is_valid": True, "AccessToken": "tok"}), \
+             patch.object(mgr, "_select_session_for_env", return_value=("bob", "ACME")) as picker, \
+             patch.object(mgr, "_fetch_token_kinetic", return_value="tok"), \
+             patch("builtins.input", side_effect=list(answers)) as ask, \
+             patch("builtins.print"), \
+             _tty(tty):
+            mgr.get_active_config(context, fields=("url",))
+        return token_key, picker, ask
+
+    def test_named_env_single_session_asks_in_a_terminal(self):
+        token_key, picker, ask = self._resolve_prod(answers=[""])
+        self.assertIn("Reuse session 'alice' for prod?", ask.call_args.args[0])
+        picker.assert_not_called()
+        token_key.assert_called_with("prod", "alice", "key")
+
+    def test_named_env_single_session_declined_goes_to_the_picker(self):
+        token_key, picker, _ = self._resolve_prod(answers=["n"])
+        picker.assert_called_once()
+        token_key.assert_called_with("prod", "bob", "key")
+
+    def test_named_env_single_session_kin_reuse_1_does_not_ask(self):
+        os.environ["KIN_REUSE"] = "1"
+        token_key, picker, ask = self._resolve_prod()
+        ask.assert_not_called()
+        picker.assert_not_called()
+        token_key.assert_called_with("prod", "alice", "key")
+
+    def test_named_env_single_session_without_terminal_reuses_as_before(self):
+        token_key, _, ask = self._resolve_prod(tty=False)
+        ask.assert_not_called()
+        token_key.assert_called_with("prod", "alice", "key")
+
+    def test_named_env_kin_reuse_0_picks_in_a_terminal(self):
+        os.environ["KIN_REUSE"] = "0"
+        _, picker, ask = self._resolve_prod()
+        ask.assert_not_called()
+        picker.assert_called_once()
+
+    def test_named_env_kin_reuse_0_fails_closed_without_terminal(self):
+        os.environ["KIN_REUSE"] = "0"
+        with self.assertRaises(SessionResolutionError) as ctx:
+            self._resolve_prod(tty=False)
+        self.assertIn("KIN_REUSE=0", str(ctx.exception))
+        self.assertNotIn("alice", str(ctx.exception))
+
+    def test_kin_user_is_an_explicit_choice_and_never_asks(self):
+        os.environ["KIN_USER"] = "alice"
+        token_key, picker, ask = self._resolve_prod()
+        ask.assert_not_called()
+        picker.assert_not_called()
+        token_key.assert_called_with("prod", "alice", "key")
+
+    # --- expired sessions don't count ------------------------------------------------------------------------
+
+    def test_expired_sessions_dont_make_it_ambiguous(self):
+        """Two recorded, one expired: the usable one is used (no 'multiple sessions' failure)."""
+        self.PROD = {"prod": dict(self.PROD["prod"], sessions=["old", "alice"])}
+        token_key, _, _ = self._resolve_prod(states={"old": SESSION_EXPIRED}, tty=False)
+        token_key.assert_called_with("prod", "alice", "key")
+
+    def test_only_expired_sessions_fails_closed_with_a_prune_hint(self):
+        with self.assertRaises(SessionResolutionError) as ctx:
+            self._resolve_prod(states={"alice": SESSION_EXPIRED}, tty=False)
+        self.assertIn("no usable sessions recorded (1 expired", str(ctx.exception))
+        self.assertIn("prune-sessions", str(ctx.exception))
+        self.assertNotIn("alice", str(ctx.exception))
+
+    def test_picker_hides_expired_sessions(self):
+        mgr = _bare_manager()
+        cfg = {"sessions": ["old", "bob"], "companies": "ACME"}
+        with patch.object(KineticConfigManager, "_session_state", _states({"old": SESSION_MISSING})), \
+             patch("builtins.input", side_effect=["1"]), patch("builtins.print") as out, \
+             patch.object(mgr, "set_current_company"):
+            got = mgr._select_session_for_env("prod", cfg)
+        self.assertEqual(got, ("bob", "ACME"))
+        printed = " ".join(str(c.args[0]) for c in out.call_args_list if c.args)
+        self.assertIn("1 expired session(s) for prod not shown", printed)
+        self.assertNotIn("old", printed)
+
+    # --- _session_state -------------------------------------------------------------------------------------
+
+    def _state(self, meta, entry="raw"):
+        mgr = _bare_manager()
+        with patch.object(mgr, "_get_token_key", return_value="slot"), \
+             patch.object(mgr, "_get_token_meta", return_value=meta), \
+             patch.object(auth_mod.idp, "read_token_entry", return_value=entry):
+            return mgr._session_state("prod", {"api_key": "key"}, "alice")
+
+    def test_session_state(self):
+        cases = [
+            ({"_is_valid": True, "AccessToken": "t"}, SESSION_ACTIVE),
+            ({"_is_valid": False, "auth_method": "idp", "refresh_token": "r"}, SESSION_RENEWABLE),
+            ({"_is_valid": False, "auth_method": "idp", "refresh_token": ""}, SESSION_EXPIRED),
+            ({"_is_valid": False}, SESSION_EXPIRED),   # password session: needs the password again
+            ({"_is_valid": False, "_tokens_locked": True, "_tokens_unreadable": True}, SESSION_UNKNOWN),
+            ({"_is_valid": False, "_chunks_missing": True}, SESSION_UNKNOWN),
+        ]
+        for meta, expected in cases:
+            self.assertEqual(self._state(meta), expected, meta)
+
+    def test_session_state_without_meta(self):
+        self.assertEqual(self._state(None, entry=None), SESSION_MISSING)
+        self.assertEqual(self._state(None, entry="encrypted-blob"), SESSION_UNKNOWN)   # vault locked
+
+    def test_session_state_keyring_error_is_unknown(self):
+        mgr = _bare_manager()
+        with patch.object(mgr, "_get_token_key", return_value="slot"), \
+             patch.object(mgr, "_get_token_meta", side_effect=OSError("keyring unavailable")):
+            self.assertEqual(mgr._session_state("prod", {"api_key": "key"}, "alice"), SESSION_UNKNOWN)
+
+    # --- prompt_for_env quick-connect -----------------------------------------------------------------------
+
+    def _quick_connect(self, answers=(), tty=True):
+        mgr = _bare_manager()
+        servers = {"prod": {"url": "https://prod.example", "api_key": "key", "companies": "ACME",
+                            "sessions": ["alice"]}}
+        meta = {"_is_valid": True, "env_name": "prod", "user_id": "alice", "current_company": "ACME"}
+        with patch.object(auth_mod, "keyring") as kr, \
+             patch.object(mgr, "_get_server_dict", return_value=servers), \
+             patch.object(mgr, "_get_token_key", return_value="prod-alice-abc"), \
+             patch.object(mgr, "_get_token_meta", return_value=meta), \
+             patch.object(mgr, "_select_session_for_env", return_value=("bob", "ACME")) as picker, \
+             patch("builtins.input", side_effect=list(answers)) as ask, \
+             patch("builtins.print"), \
+             _tty(tty):
+            kr.get_password.return_value = "prod-alice-abc"
+            got = mgr.prompt_for_env()
+        return got, picker, ask
+
+    def test_quick_connect_asks_in_a_terminal(self):
+        got, picker, ask = self._quick_connect(answers=["y"])
+        self.assertEqual(got, ("prod", "alice", "ACME"))
+        self.assertIn("Reuse this session?", ask.call_args.args[0])
+        picker.assert_not_called()
+
+    def test_quick_connect_declined_shows_the_environment_menu(self):
+        got, picker, ask = self._quick_connect(answers=["n", "1"])
+        self.assertEqual(got, ("prod", "bob", "ACME"))
+        self.assertEqual(ask.call_count, 2)
+        picker.assert_called_once()
+
+    def test_quick_connect_kin_reuse_1_does_not_ask(self):
+        os.environ["KIN_REUSE"] = "1"
+        got, _, ask = self._quick_connect()
+        self.assertEqual(got, ("prod", "alice", "ACME"))
+        ask.assert_not_called()
+
+    def test_quick_connect_without_terminal_reuses_as_before(self):
+        got, _, ask = self._quick_connect(tty=False)
+        self.assertEqual(got, ("prod", "alice", "ACME"))
+        ask.assert_not_called()
+
+    def test_quick_connect_kin_reuse_0_skips_the_last_session(self):
+        os.environ["KIN_REUSE"] = "0"
+        got, picker, ask = self._quick_connect(answers=["1"])
+        self.assertEqual(got, ("prod", "bob", "ACME"))
+        self.assertIn("Selection", ask.call_args.args[0])
+        picker.assert_called_once()
+
+    def test_environment_menu_without_terminal_raises_instead_of_reading_eof(self):
+        os.environ["KIN_REUSE"] = "0"
+        with self.assertRaises(SessionResolutionError) as ctx:
+            self._quick_connect(tty=False)
+        self.assertIn("Name the environment", str(ctx.exception))
+        self.assertIn("KIN_REUSE=0", str(ctx.exception))
+
+    # --- prune_sessions -------------------------------------------------------------------------------------
+
+    def _prune(self, states, recheck=None, answers=(), tty=True, pointer="", delete_effect=None, **kw):
+        mgr = _bare_manager()
+        servers = {"prod": {"api_key": "key", "sessions": ["alice", "old", "gone", "locked"]},
+                   "pilot": {"api_key": "key2", "sessions": ["carol"]}}
+        calls = {}
+
+        def state(self_, env, cfg, user):
+            calls[user] = calls.get(user, 0) + 1
+            if recheck and calls[user] > 1 and user in recheck:
+                return recheck[user]
+            return states.get(user, SESSION_ACTIVE)
+
+        with patch.object(auth_mod, "keyring") as kr, \
+             patch.object(mgr, "_get_server_dict", return_value=servers), \
+             patch.object(mgr, "_save_server_dict") as save, \
+             patch.object(mgr, "_vault_pass_if_known", return_value=None), \
+             patch.object(KineticConfigManager, "_session_state", state), \
+             patch.object(mgr, "_get_token_key", side_effect=lambda env, user, key: f"{env}-{user}"), \
+             patch.object(auth_mod.idp, "delete_session", return_value=True, side_effect=delete_effect) as delete, \
+             patch("builtins.input", side_effect=list(answers)), \
+             patch("builtins.print"), \
+             _tty(tty):
+            kr.get_password.return_value = pointer
+            removed = mgr.prune_sessions(**kw)
+        return removed, servers, save, delete, kr
+
+    STALE = {"old": SESSION_EXPIRED, "gone": SESSION_MISSING, "locked": SESSION_UNKNOWN}
+
+    def test_prune_removes_only_expired_and_missing(self):
+        removed, servers, save, delete, kr = self._prune(self.STALE, answers=["y"], pointer="prod-old")
+        self.assertEqual(removed, 2)
+        self.assertEqual(servers["prod"]["sessions"], ["alice", "locked"])
+        self.assertEqual(servers["pilot"]["sessions"], ["carol"])
+        self.assertEqual({c.args[0] for c in delete.call_args_list}, {"prod-old", "prod-gone"})
+        save.assert_called_once()
+        kr.delete_password.assert_called_once_with("KineticSDK", "LAST_GLOBAL_SESSION")
+
+    def test_prune_keeps_the_pointer_when_it_names_a_kept_session(self):
+        _, _, _, _, kr = self._prune(self.STALE, answers=["y"], pointer="prod-alice")
+        kr.delete_password.assert_not_called()
+
+    def test_prune_dry_run_changes_nothing(self):
+        removed, servers, save, delete, _ = self._prune(self.STALE, dry_run=True)
+        self.assertEqual(removed, 0)
+        self.assertEqual(len(servers["prod"]["sessions"]), 4)
+        save.assert_not_called()
+        delete.assert_not_called()
+
+    def test_prune_declined_changes_nothing(self):
+        removed, _, save, delete, _ = self._prune(self.STALE, answers=["n"])
+        self.assertEqual(removed, 0)
+        save.assert_not_called()
+        delete.assert_not_called()
+
+    def test_prune_without_terminal_needs_yes(self):
+        with self.assertRaises(SessionResolutionError):
+            self._prune(self.STALE, tty=False)
+        removed, _, _, _, _ = self._prune(self.STALE, tty=False, assume_yes=True)
+        self.assertEqual(removed, 2)
+
+    def test_prune_keeps_a_session_renewed_meanwhile(self):
+        removed, servers, _, delete, _ = self._prune(self.STALE, recheck={"old": SESSION_ACTIVE}, answers=["y"])
+        self.assertEqual(removed, 1)
+        self.assertIn("old", servers["prod"]["sessions"])
+        self.assertEqual([c.args[0] for c in delete.call_args_list], ["prod-gone"])
+
+    def test_prune_one_environment(self):
+        removed, servers, _, _, _ = self._prune({"carol": SESSION_EXPIRED, **self.STALE}, answers=["y"],
+                                                 env_name="PILOT")
+        self.assertEqual(removed, 1)
+        self.assertEqual(servers["pilot"]["sessions"], [])
+        self.assertEqual(len(servers["prod"]["sessions"]), 4)
+
+    def test_prune_busy_session_stays_listed(self):
+        """A session another process holds (delete_session raises IdPError) stays listed, to prune later."""
+        busy = auth_mod.idp.IdPError("busy")
+        removed, servers, save, _, _ = self._prune({"old": SESSION_EXPIRED}, answers=["y"], delete_effect=busy)
+        self.assertEqual(removed, 0)
+        self.assertIn("old", servers["prod"]["sessions"])
+        save.assert_called_once()
+
+    def test_prune_nothing_to_do(self):
+        removed, _, save, _, _ = self._prune({})
+        self.assertEqual(removed, 0)
+        save.assert_not_called()
 
 
 class TestFetchTokenNonInteractive(unittest.TestCase):

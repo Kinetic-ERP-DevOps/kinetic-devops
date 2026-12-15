@@ -13,6 +13,15 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
 - The Forgejo workflows take their runner labels from Actions variables (`RUNNER_DEFAULT`, `RUNNER_TESTS`,
   `RUNNER_WHEEL`, `RUNNER_DOTNET`), so each repo can choose its own runners without editing the workflows.
   Without them the labels are the same as before. See *scripts/README.md*. (#86)
+- `auth prune-sessions [ENV] [--dry-run] [--yes]` removes sessions that need a new sign-in anyway: the access
+  token has expired and there is no IdP refresh token to renew it, or no token is stored at all. Active
+  sessions, IdP sessions that still renew, and sessions that can't be read (for example a locked vault) are
+  kept. Each session is checked again just before removal, so one renewed meanwhile stays. It asks y/N first
+  (`--yes` is required without a terminal) and clears the last-session pointer if it named a removed session.
+  Unlike `clean-sessions`, nothing usable is removed.
+- `KIN_REUSE` decides whether an offered session is reused: unset asks in a terminal, `1` reuses without
+  asking, `0` never reuses (pick a session in a terminal; fail without one). Any other value warns and counts
+  as unset. It replaces the undocumented `KIN_PROMPT_REUSE`.
 - `find_sensitive_data` lets through exact, case-sensitive spellings listed under `"sensitive_scan_allow"` in
   the local site file (`$KINETIC_TRACE_REDACTIONS`, else `~/.kinetic-devops/trace_redactions.json`).
   Patterns still match regardless of case, so a sensitive match that is also an ordinary word can be allowed
@@ -88,6 +97,17 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
   clone's git config (`sync-main.fork`, `sync-main.branch`) as the defaults from then on.
 
 ### Changed
+- Sessions are no longer reused without asking in a terminal. `auth use` (and every tool that picks a session
+  the same way) shows the last active session and asks "Reuse this session? [Y/n]"; `auth use ENV` asks the
+  same before taking the environment's only usable session. Without a terminal both still reuse as before
+  (set `KIN_REUSE=0` to make scripts fail instead). Answering n goes to the session picker. The prompt was
+  added back on 2026-08-27 but that fix never reached main.
+- Expired sessions (as `prune-sessions` defines them) are left out of the session picker, with a count and a
+  pointer to `prune-sessions`, and no longer make an environment "ambiguous": with one usable session among
+  expired ones, that session is used. `idp-login` still lists every recorded session, since signing in again
+  is how an expired one is renewed.
+- With no environment named and no terminal, choosing an environment fails with what to pass (`--env`,
+  `KIN_USER`) instead of an "EOF when reading a line" error.
 - `analysis diff` reviews a diff larger than the budget **in chunks** instead of truncating it (before:
   everything after 4500 characters was dropped). Chunks split at file, then hunk boundaries and keep
   their file header; each gets a GO/NO-GO and the item's verdict combines them (any NO-GO -> NO-GO,
