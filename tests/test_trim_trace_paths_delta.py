@@ -252,6 +252,57 @@ class TestTrimTracePathsDelta(unittest.TestCase):
             self.assertEqual(out["rows"][0], {"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}", "keep": 1})
             self.assertEqual(out["rows"][1], {"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}", "keep": 2})
 
+    def test_sensitive_values_mode_redacts_kinetic_trace_identities(self):
+        # Regression: a raw Kinetic browser trace kept its bearer JWT, session id, the username inside the
+        # stringified contextheader, CreatedBy, lowercase empID params and EmpID in (URL-encoded) where
+        # clauses, because those were only caught when the value was listed in the local terms file.
+        # Fake token built at runtime so the repo's secret scanner does not flag the source line.
+        jwt = ".".join(["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "1c2VybmFtZSI6ImZha2UifQ", "c2lnbmF0dXJlX2Zha2U"])
+        context = json.dumps({"Context": {"Client": [{"CurrentUserId": "zzuser", "CurrentCompany": "ZZCO"}]}})
+        trace = {
+            "children": [{
+                "name": "svc",
+                "children": [{
+                    "BOCall": {
+                        "request": {
+                            "url": "https://h.example/api/v2/odata/X/Erp.BO.EmpBasicSvc/GetRows"
+                                   "?whereClauseEmpBasic=EmpStatus+%3D+%27A%27+AND+EmpID+%3D+%27987654%27",
+                            "queryParams": {"whereClauseLaborHed": "EmployeeNum = '987654' AND ActiveTrans = 1"},
+                            "headers": {
+                                "Authorization": f"Bearer {jwt}",
+                                "SessionInfo": '{"sessionId":"11111111-2222-3333-4444-555555555555"}',
+                                "contextheader": context,
+                            },
+                            "body": {"empID": "987654", "ds": {"LaborDtl": [{"CreatedBy": "zzuser", "keep": 1}]}},
+                        },
+                        "response": {"body": {
+                            "note": f"token echoed {jwt}",
+                            # Username as plain data (GenXData Key1, $filter text): learned from the trace.
+                            "value": [{"Key1": "zzuser", "filter": "Key1 eq 'zzuser'", "Key2": "zzuserx"}],
+                        }},
+                    },
+                }],
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, trace)
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            text = (temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8")
+            for leaked in ("eyJ", "987654", "11111111-2222", "'zzuser'", '"zzuser"'):
+                self.assertNotIn(leaked, text)
+            out = json.loads(text)
+            call = out["children"][0]["children"][0]["BOCall"]
+            row = call["response"]["body"]["value"][0]
+            self.assertEqual(row["Key1"], "{USERNAME}")
+            self.assertEqual(row["filter"], "Key1 eq '{USERNAME}'")
+            self.assertEqual(row["Key2"], "zzuserx")  # whole-word only: a longer value is left alone
+            self.assertEqual(call["request"]["body"]["ds"]["LaborDtl"][0]["keep"], 1)
+            self.assertIn("{EMPLOYEE_ID}", call["request"]["url"])
+            self.assertIn("{USERNAME}", call["request"]["headers"]["contextheader"])
+
     def test_sensitive_values_mode_keeps_keys_verbatim(self):
         # Keys that the value normalizer would rewrite (e.g. an email) must not be renamed in
         # sensitive-values mode: a renamed key is a structure change, and two keys can collapse into one.

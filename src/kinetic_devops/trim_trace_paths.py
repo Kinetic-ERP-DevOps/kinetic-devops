@@ -87,6 +87,17 @@ URL_EMP_QUERY_RE = re.compile(r"([?&](?:employee|employeeid|employeenum|empid)=)
 URL_USER_SEGMENT_RE = re.compile(r"(/(?:user|users|userid|username)/)([^/?#]+)", re.IGNORECASE)
 URL_EMP_SEGMENT_RE = re.compile(r"(/(?:employee|employees|employeeid|empid)/)([^/?#]+)", re.IGNORECASE)
 VERY_LONG_TOKEN_RE = re.compile(r"[A-Za-z._\-0-9]{1000,}")
+# Credentials and identities that must be caught without a configured terms list.
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+(?!\{TOKEN\})[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+SESSION_ID_RE = re.compile(r'((?:\\?")session_?id(?:\\?")\s*:\s*(?:\\?"))[^"\\]+', re.IGNORECASE)
+# Identity values in SQL-style where clauses, plain or URL-encoded: EmpID = '123' / EmpID+%3D+%27123%27.
+_WHERE_EQ = r"(?:\s|\+|%20)*(?:=|%3D)(?:\s|\+|%20)*(?:'|%27)"
+WHERE_EMPLOYEE_RE = re.compile(r"\b((?:EmpID|EmployeeNum|EmployeeID)" + _WHERE_EQ + r")[^'%&]+", re.IGNORECASE)
+WHERE_USER_RE = re.compile(
+    r"\b((?:UserID|DcdUserID|CreatedBy|ChangedBy|EntryPerson)" + _WHERE_EQ + r")[^'%&]+", re.IGNORECASE
+)
+_CONTEXT_IDENTITY_HINTS = ("Company", "Plant", "User", "Employee", "EmpID")
 CANONICAL_PLACEHOLDER_RE = re.compile(
     r"\{(INSTANCE|HOST|COMPANY_ID|PLANT_ID|NAME|EMPLOYEE_ID|USERNAME|TOKEN)\}",
     re.IGNORECASE,
@@ -182,6 +193,74 @@ DEFAULT_VALUE_REDACTION_BY_KEY: dict[str, str] = {
     "Country": "{COUNTRY}",
     "WorkstationID": "{WORKSTATION_ID}",
 }
+
+# Matched case-insensitively, after the exact-case map above. Covers request headers and the
+# lower/camel-case parameter names Kinetic sends (empID, ipEmpID, employeeID).
+VALUE_REDACTION_BY_KEY_CI: dict[str, str] = {
+    "authorization": "{AUTHORIZATION}",
+    "x-api-key": "{API_KEY}",
+    "sessionid": "{SESSION_ID}",
+    "empid": "{EMPLOYEE_ID}",
+    "ipempid": "{EMPLOYEE_ID}",
+    "employeeid": "{EMPLOYEE_ID}",
+    "employeenum": "{EMPLOYEE_ID}",
+    "currentuserid": "{USERNAME}",
+    "createdby": "{USERNAME}",
+    "changedby": "{USERNAME}",
+    "entryperson": "{USERNAME}",
+    "dcduserid": "{USERNAME}",
+    "lastupdatedby": "{USERNAME}",
+    "workstationid": "{WORKSTATION_ID}",
+}
+
+# Identity values seen anywhere in a trace are also replaced everywhere else they occur (GenXData Key1,
+# OData $filter text, feature-flag targets...). Collected per file from these keys before redaction.
+_USERNAME_SOURCE_KEYS = {
+    "currentuserid", "userid", "username", "user", "createdby", "changedby", "dcduserid",
+    "entryperson", "lastupdatedby",
+}
+_EMPLOYEE_SOURCE_KEYS = {"employeenum", "employeeid", "empid", "ipempid"}
+_CONTEXT_USER_RE = re.compile(r'"CurrentUserId"\s*:\s*"([^"{}]+)"')
+_PLACEHOLDER_ONLY_RE = re.compile(r"^\{[A-Za-z_]+\}$")
+# Set by process_file for the file being processed; applied by normalize_trace_string.
+_TRACE_IDENTITY_SUBS: list[tuple[re.Pattern, str]] = []
+
+
+def collect_trace_identities(node: Any) -> list[tuple[re.Pattern, str]]:
+    """Return (pattern, placeholder) pairs for usernames/employee ids found in this trace."""
+    users: set[str] = set()
+    employees: set[str] = set()
+
+    def add(bucket: set[str], value: Any) -> None:
+        text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+        if len(text) >= 3 and not _PLACEHOLDER_ONLY_RE.match(text):
+            bucket.add(text)
+
+    def walk(o: Any) -> None:
+        if isinstance(o, dict):
+            for k, v in o.items():
+                lk = str(k).lower()
+                if lk in _USERNAME_SOURCE_KEYS and not isinstance(v, (dict, list)):
+                    add(users, v)
+                elif lk in _EMPLOYEE_SOURCE_KEYS and not isinstance(v, (dict, list)):
+                    add(employees, v)
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str) and "CurrentUserId" in o:
+            for m in _CONTEXT_USER_RE.finditer(o):
+                add(users, m.group(1))
+
+    walk(node)
+    subs: list[tuple[re.Pattern, str]] = []
+    if users:
+        alt = "|".join(re.escape(u) for u in sorted(users, key=len, reverse=True))
+        subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])", re.IGNORECASE), "{USERNAME}"))
+    if employees:
+        alt = "|".join(re.escape(e) for e in sorted(employees, key=len, reverse=True))
+        subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])"), "{EMPLOYEE_ID}"))
+    return subs
 
 # Built-in path presets tuned for Kinetic/Epicor trace payloads.
 PRESETS: dict[str, list[str]] = {
@@ -624,6 +703,16 @@ def record_removal(stats: Stats, path: str, rule: str) -> None:
 
 def normalize_trace_string(value: str) -> str:
     normalized = value
+    normalized = JWT_RE.sub("{TOKEN}", normalized)
+    normalized = AUTH_SCHEME_RE.sub(r"\1 {TOKEN}", normalized)
+    normalized = SESSION_ID_RE.sub(r"\1{SESSION_ID}", normalized)
+    normalized = WHERE_EMPLOYEE_RE.sub(r"\1{EMPLOYEE_ID}", normalized)
+    normalized = WHERE_USER_RE.sub(r"\1{USERNAME}", normalized)
+    for pattern, placeholder in _TRACE_IDENTITY_SUBS:
+        normalized = pattern.sub(placeholder, normalized)
+    # Stringified JSON (e.g. the contextheader) carries CurrentUserId/Company/Plant as text.
+    if '"' in normalized and any(h in normalized for h in _CONTEXT_IDENTITY_HINTS):
+        normalized = normalize_context_identity_fields_in_text(normalized)
     normalized = BACKREF_WRAPPED_PLACEHOLDER_RE.sub(r"{\1}", normalized)
     normalized = EMAIL_RE.sub("{EMAIL}", normalized)
     normalized = ESCAPED_PLACEHOLDER_RE.sub(r"{\1}", normalized)
@@ -988,6 +1077,8 @@ def redact_values_by_key(node: Any, stats: Stats) -> Any:
         out: dict[str, Any] = {}
         for key, value in node.items():
             replacement = DEFAULT_VALUE_REDACTION_BY_KEY.get(key)
+            if replacement is None and isinstance(key, str):
+                replacement = VALUE_REDACTION_BY_KEY_CI.get(key.lower())
             if replacement is None or isinstance(value, dict):
                 out[key] = redact_values_by_key(value, stats)
             elif isinstance(value, list):
@@ -1641,9 +1732,14 @@ def process_file(
         ),
     )
     trimmed = trim_node(data, "", drop_patterns, drop_keys, stats)
-    trimmed = normalize_placeholder_repeats(
-        trimmed, "", stats, normalize_keys=redact_mode != "sensitive-values"
-    )
+    # Learn this trace's own usernames/employee ids so they are replaced wherever they appear.
+    _TRACE_IDENTITY_SUBS[:] = collect_trace_identities(trimmed)
+    try:
+        trimmed = normalize_placeholder_repeats(
+            trimmed, "", stats, normalize_keys=redact_mode != "sensitive-values"
+        )
+    finally:
+        _TRACE_IDENTITY_SUBS.clear()
     trimmed = compact_stringified_call_context(trimmed, "", stats)
     trimmed = redact_values_by_key(trimmed, stats)
     if redact_mode != "sensitive-values" and strip_empty_call_context:
