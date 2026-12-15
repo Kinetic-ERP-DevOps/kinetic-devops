@@ -335,6 +335,24 @@ class TestTrimTracePathsDelta(unittest.TestCase):
             # An object under "target" keeps its shape; its own keys follow the usual rules.
             self.assertEqual(flags[2]["Target"], {"UserID": "{UserID}", "kind": "user"})
 
+    def test_company_list_redacts_each_company(self):
+        trace = {
+            "Session": {"CompanyList": "ZZA~ZZB~ZZC", "companylist": "ZZA"},
+            "rows": [{"CompanyList": ""}, {"CompanyList": "ZZA,ZZB"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, trace)
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            # One placeholder per company, separators kept, so the count stays visible.
+            self.assertEqual(out["Session"]["CompanyList"], "{COMPANY_ID}~{COMPANY_ID}~{COMPANY_ID}")
+            self.assertEqual(out["Session"]["companylist"], "{COMPANY_ID}")
+            self.assertEqual(out["rows"][0]["CompanyList"], "")
+            self.assertEqual(out["rows"][1]["CompanyList"], "{COMPANY_ID},{COMPANY_ID}")
+
     def test_sensitive_values_mode_keeps_keys_verbatim(self):
         # Keys that the value normalizer would rewrite (e.g. an email) must not be renamed in
         # sensitive-values mode: a renamed key is a structure change, and two keys can collapse into one.

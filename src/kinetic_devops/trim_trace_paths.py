@@ -216,6 +216,13 @@ VALUE_REDACTION_BY_KEY_CI: dict[str, str] = {
     "target": "{TARGET}",
 }
 
+# Matched case-insensitively. String values are delimited lists ("A~B~C"): each item gets the placeholder
+# and the separators stay, so the item count is still visible ("{COMPANY_ID}~{COMPANY_ID}~{COMPANY_ID}").
+DELIMITED_VALUE_REDACTION_BY_KEY_CI: dict[str, str] = {
+    "companylist": "{COMPANY_ID}",
+}
+_DELIMITED_ITEM_RE = re.compile(r"[^~,]+")
+
 # Identity values seen anywhere in a trace are also replaced everywhere else they occur (GenXData Key1,
 # OData $filter text, feature-flag targets, IdP URLs...). Collected per file from these keys before redaction.
 _USERNAME_SOURCE_KEYS = {
@@ -1089,6 +1096,14 @@ def redact_values_by_key(node: Any, stats: Stats) -> Any:
             replacement = DEFAULT_VALUE_REDACTION_BY_KEY.get(key)
             if replacement is None and isinstance(key, str):
                 replacement = VALUE_REDACTION_BY_KEY_CI.get(key.lower())
+            delimited = DELIMITED_VALUE_REDACTION_BY_KEY_CI.get(key.lower()) if isinstance(key, str) else None
+            if delimited is not None and isinstance(value, str):
+                redacted = _DELIMITED_ITEM_RE.sub(delimited, value)
+                if redacted != value:
+                    stats.normalized += 1
+                out[key] = redacted
+                continue
+            replacement = replacement or delimited   # a real JSON list or a lone scalar: the usual handling
             if replacement is None or isinstance(value, dict):
                 out[key] = redact_values_by_key(value, stats)
             elif isinstance(value, list):
