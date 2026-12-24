@@ -153,8 +153,11 @@ def _print_summary(out_dir: Path) -> None:
 def _record_pass(repo_root: Path, sha: str) -> None:
     record = Path(_git("rev-parse", "--path-format=absolute", "--git-path",
                        "kinetic-sandbox-passed", cwd=repo_root))
+    # The tree too: a pre-commit run tests a snapshot commit of the staged content, whose tree is
+    # the real commit's tree, so pre-push can skip the real commit without testing it again.
+    tree = _git("rev-parse", f"{sha}^{{tree}}", cwd=repo_root)
     with record.open("a", encoding="utf-8") as fh:
-        fh.write(f"{sha}\n")
+        fh.write(f"{sha}\ntree:{tree}\n")
 
 
 # --- kept sandbox via the wsb CLI -------------------------------------------

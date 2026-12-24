@@ -69,13 +69,18 @@ real hooks directory (shared by all worktrees of the clone).
   `KINETIC_ALLOW_MAIN=1` skips it for one command.
 - **pre-commit** (always on): the branch guard, then a blocking sensitive-data scan of the staged
   content, then the test suite with native checks deferred (see below). It runs through `uv run`.
+  With `git config kinetic.precommitSandbox true` the suite runs in the kept Windows Sandbox instead
+  (full suite plus smoke checks on a snapshot of exactly the staged content; several times faster than a
+  native run on a machine with endpoint security). Without Windows Sandbox it falls back to the native
+  run. `KINETIC_PRECOMMIT_SANDBOX=0` runs natively for one commit even when enabled (`=1` uses the
+  sandbox once without enabling it). A pass is recorded by tree, so the pre-push check skips that content.
 - **pre-merge-commit** (always on): the branch guard.
 - **pre-rebase** (always on): the branch guard (no rebasing `main`).
 - **pre-push**: the branch guard (always on), then (opt-in) tests each pushed commit on a clean Windows in Windows Sandbox
   (`scripts/sandbox_test.py`, several minutes). Enable with `git config kinetic.prepushSandbox true`.
   Without Windows Sandbox (not every developer has it) the check is skipped with a warning and the
   push continues. `KINETIC_PREPUSH_SANDBOX=0` skips it for one push even when enabled (`=1` runs it
-  once without enabling it). Commits that already passed are skipped, so you can run
+  once without enabling it). Commits that already passed, or whose tree already passed, are skipped, so you can run
   `uv run python scripts/sandbox_test.py` before pushing.
 
 After a PR merges upstream, bring `main` up to date with `sh scripts/sync-main.sh` (`--dry-run` to see what

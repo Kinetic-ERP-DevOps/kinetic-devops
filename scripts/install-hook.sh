@@ -27,4 +27,4 @@ for name in pre-commit pre-merge-commit pre-rebase pre-push branch-guard.sh; do
     chmod +x "$hooks_dir/$name"
     echo "Installed $hooks_dir/$name"
 done
-echo "The Windows Sandbox pre-push check stays opt-in: git config kinetic.prepushSandbox true"
+echo "The Windows Sandbox checks stay opt-in: git config kinetic.precommitSandbox true (tests at commit), git config kinetic.prepushSandbox true (at push)"

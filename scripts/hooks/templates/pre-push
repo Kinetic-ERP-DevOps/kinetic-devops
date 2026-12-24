@@ -49,8 +49,14 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     [ "$local_sha" = "$ZERO" ] && continue          # branch deletion
     case " $TESTED " in *" $local_sha "*) continue ;; esac
     TESTED="$TESTED $local_sha"
-    if grep -qx "$local_sha" "$(git rev-parse --git-path kinetic-sandbox-passed)" 2>/dev/null; then
+    PASSED="$(git rev-parse --git-path kinetic-sandbox-passed)"
+    if grep -qx "$local_sha" "$PASSED" 2>/dev/null; then
         echo "pre-push: $local_sha already passed the Windows Sandbox test."
+        continue
+    fi
+    # Same content already passed (the pre-commit sandbox run tests a snapshot with this tree).
+    if grep -qx "tree:$(git rev-parse "$local_sha^{tree}" 2>/dev/null)" "$PASSED" 2>/dev/null; then
+        echo "pre-push: $local_sha's content already passed the Windows Sandbox test."
         continue
     fi
     echo "pre-push: Windows Sandbox test of $local_ref ($local_sha)..."
