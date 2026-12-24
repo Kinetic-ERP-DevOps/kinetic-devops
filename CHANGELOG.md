@@ -10,6 +10,9 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
 ## [Unreleased]
 
 ### Added
+- The Forgejo workflows take their runner labels from Actions variables (`RUNNER_DEFAULT`, `RUNNER_TESTS`,
+  `RUNNER_WHEEL`, `RUNNER_DOTNET`), so each repo can choose its own runners without editing the workflows.
+  Without them the labels are the same as before. See *scripts/README.md*. (#86)
 - `find_sensitive_data` lets through exact, case-sensitive spellings listed under `"sensitive_scan_allow"` in
   the local site file (`$KINETIC_TRACE_REDACTIONS`, else `~/.kinetic-devops/trace_redactions.json`).
   Patterns still match regardless of case, so a sensitive match that is also an ordinary word can be allowed

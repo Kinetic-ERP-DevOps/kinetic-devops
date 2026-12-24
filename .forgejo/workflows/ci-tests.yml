@@ -13,8 +13,16 @@ on:
 permissions:
   contents: read
 
-# Linux coverage on real distros, no Ubuntu: every job runs directly on a fresh VM of the distro in runs-on
-# (the home runner's native labels: alpine = musl/OpenRC, fedora-coreos = rpm-ostree/SELinux, arch = rolling
+# Each repo picks its runners with variables (Settings -> Actions, repo or org); unset = the default:
+#   RUNNER_DEFAULT  label for the sensitive data gate, also used by sync.yml and ci-bot.yml (alpine)
+#   RUNNER_TESTS    JSON list of labels; every supported Python is tested on each
+#                   (["alpine", "fedora-coreos", "arch"])
+#   RUNNER_WHEEL    label for the wheel smoke test (fedora-coreos); none skips the job
+#   RUNNER_DOTNET   label for the EFx syntax check build (arch); none skips the job
+# A job whose label no runner has waits in the queue, so set these where the default labels don't exist.
+#
+# The defaults cover real distros, no Ubuntu: every job runs directly on a fresh VM of the distro in runs-on
+# (native runner labels: alpine = musl/OpenRC, fedora-coreos = rpm-ostree/SELinux, arch = rolling
 # glibc). Every supported Python is tested on every distro (one VM per job; the distro is in the job name).
 # Python comes from uv (managed builds, musl included): the setup-python action only has Ubuntu builds.
 # UV_PYTHON overrides the repo's .python-version (3.14, for local work); jobs set their own.
@@ -25,7 +33,7 @@ env:
 jobs:
   sensitive-data-gate:
     name: Sensitive Data Gate
-    runs-on: alpine
+    runs-on: ${{ vars.RUNNER_DEFAULT || 'alpine' }}
 
     steps:
       - name: Checkout
@@ -53,7 +61,7 @@ jobs:
       matrix:
         # Every supported Python (a test keeps branch protection equal to this list) on every host OS.
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        distro: [alpine, fedora-coreos, arch]
+        distro: ${{ fromJSON(vars.RUNNER_TESTS || '["alpine", "fedora-coreos", "arch"]') }}
     env:
       UV_PYTHON: ${{ matrix.python-version }}
 
@@ -89,7 +97,8 @@ jobs:
 
   wheel-smoke-test:
     name: Built Wheel Smoke Test
-    runs-on: fedora-coreos
+    if: vars.RUNNER_WHEEL != 'none'
+    runs-on: ${{ vars.RUNNER_WHEEL || 'fedora-coreos' }}
     needs: sensitive-data-gate
 
     steps:
@@ -146,7 +155,8 @@ jobs:
 
   efx-syntax-check-tool-build:
     name: EFx Syntax Check Tool Build
-    runs-on: arch
+    if: vars.RUNNER_DOTNET != 'none'
+    runs-on: ${{ vars.RUNNER_DOTNET || 'arch' }}
     env:
       DOTNET_SYSTEM_GLOBALIZATION_INVARIANT: "1"   # minimal VMs have no ICU; the build needs no culture data
 

@@ -253,6 +253,19 @@ distro (`Python Test Gate (required, py3.11, alpine)`), so the example's Forgejo
 (`CI Tests / Python Test Gate (required, py3.11, *`: that version on all distros). Keep advisory checks (Windows, wheel smoke, EFx build)
 non-required so merges can proceed while still flagging problems.
 
+The Forgejo workflows read their runner labels from Actions variables (repo or org), so a repo with other runners
+needs no workflow edits. Without them the defaults apply:
+
+| Variable | Used by | Default |
+|---|---|---|
+| `RUNNER_DEFAULT` | sensitive data gate, `sync.yml`, `ci-bot.yml` | `alpine` |
+| `RUNNER_TESTS` | Python test gates: a JSON list, each label tests every Python version | `["alpine", "fedora-coreos", "arch"]` |
+| `RUNNER_WHEEL` | wheel smoke test (`none` skips it) | `fedora-coreos` |
+| `RUNNER_DOTNET` | EFx syntax check build (`none` skips it) | `arch` |
+
+A tag or branch run uses the workflow files of the commit it runs on, so older branches keep the fixed labels until
+they include this change.
+
 The same GitHub rulesets as JSON for the web UI (Settings > Rules > Rulesets > New ruleset > Import):
 `scripts/github-rulesets/protect-main.json` (main: PR with 1 approval, resolved conversations, squash only, the
 checks above from GitHub Actions, up to date with main, no force push or deletion, no bypass) and
