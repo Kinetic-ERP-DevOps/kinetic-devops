@@ -229,6 +229,9 @@ python -m kinetic_devops solutions --env <TARGET_ENV> --user <USER> recreate exp
 # Build a CAB package from a solution on the server
 python -m kinetic_devops solutions --env <ENV> --user <USER> build MySolution
 
+# Build and download it, with BAQs ordered so each installs after the BAQs it references
+uv run python -m kinetic_devops solutions --env <ENV> --user <USER> build MySolution --out-dir exports/solutions/build
+
 # Install a CAB package
 python -m kinetic_devops solutions --env <ENV> --user <USER> install temp/MySolution.cab
 

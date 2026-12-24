@@ -10,6 +10,11 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
 ## [Unreleased]
 
 ### Added
+- `solutions build --out-dir` orders BAQs by dependency. When BAQs in a package reference each other, each one is
+  placed in a numbered subfolder after the BAQs it references, so the package installs in one pass instead of
+  skipping BAQs whose references aren't there yet. The package as built is kept beside it (`.as-built`), and the
+  result's `baq_order` shows the order and any referenced BAQs that aren't in the package. `--no-baq-order` turns
+  this off.
 - `find_sensitive_data` lets through exact, case-sensitive spellings listed under `"sensitive_scan_allow"` in
   the local site file (`$KINETIC_TRACE_REDACTIONS`, else `~/.kinetic-devops/trace_redactions.json`).
   Patterns still match regardless of case, so a sensitive match that is also an ordinary word can be allowed

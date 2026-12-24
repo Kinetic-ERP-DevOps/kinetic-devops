@@ -11,13 +11,16 @@ Goal:
 
 import argparse
 import base64
+import io
 import json
 import os
 import re
 import sys
 import zipfile
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
+from xml.sax.saxutils import unescape
 
 if __package__:
     from .base_client import KineticBaseClient
@@ -92,6 +95,151 @@ MESSAGE_KEYS = {"message", "validationmsg", "logrecords"}
 IGNORE_LINE_PATTERNS = [
     re.compile(r"\b0\s+errors?\b", re.IGNORECASE),
 ]
+
+PACKAGE_MANIFEST = "manifest.xml"
+PACKAGE_DATA_DIR = "Database"
+PACKAGE_DATA_BLOCK = re.compile(
+    r'(?P<open>[ \t]*<Directory name="Database"(?P<attrs>[^>]*)>[ \t]*(?P<eol>\r?\n))'
+    r"(?P<files>.*?)"
+    r"(?P<close>[ \t]*</Directory>)",
+    re.DOTALL,
+)
+PACKAGE_FILE_LINE = re.compile(r'[ \t]*<File name="(?P<name>[^"]+)"[^>]*/>[ \t]*\r?\n')
+
+
+def _read_packaged_query(payload: bytes) -> Tuple[str, List[str]]:
+    """Return a packaged BAQ's ID and the IDs of the BAQs it references."""
+    with zipfile.ZipFile(io.BytesIO(payload)) as inner:
+        root = ET.fromstring(inner.read("DynamicQuery"))
+    query_id = ""
+    references: List[str] = []
+    for row in root:
+        table = row.tag.rsplit("}", 1)[-1]
+        if table not in ("DynamicQueryDesigner", "QueryReferenceDesigner"):
+            continue
+        values = {cell.tag.rsplit("}", 1)[-1]: (cell.text or "").strip() for cell in row}
+        if table == "DynamicQueryDesigner":
+            query_id = query_id or values.get("QueryID", "")
+        elif values.get("RefQueryID") and values["RefQueryID"] not in references:
+            references.append(values["RefQueryID"])
+    if not query_id:
+        raise ValueError("no query ID found")
+    return query_id, references
+
+
+def _dependency_levels(references: Dict[str, Set[str]]) -> List[List[str]]:
+    """Group names so that each one comes in a later group than everything it references."""
+    remaining = dict(references)
+    placed: Set[str] = set()
+    levels: List[List[str]] = []
+    while remaining:
+        ready = sorted(name for name, needs in remaining.items() if needs <= placed)
+        if not ready:
+            raise ValueError("BAQs reference each other in a loop: " + ", ".join(sorted(remaining)))
+        levels.append(ready)
+        placed.update(ready)
+        for name in ready:
+            del remaining[name]
+    return levels
+
+
+def order_package_queries(package_file: str, output_file: str) -> Dict[str, Any]:
+    """Write a copy of a solution package whose BAQs install after the BAQs they reference.
+
+    The server imports a folder's BAQs in an order the manifest can't change, and skips a BAQ
+    whose referenced BAQ isn't there yet. It does take subfolders in order, so each dependency
+    level goes into its own ("Database\\01", "Database\\02", ...). File names must stay as built,
+    because the server takes the BAQ ID from them.
+
+    Nothing is written when no BAQ in the package references another one in it (status
+    "not_needed") or when its BAQs are already in subfolders ("already_ordered"). Raises
+    ValueError if the package can't be ordered.
+    """
+    summary: Dict[str, Any] = {"status": "not_needed", "levels": [], "references_outside_package": {}}
+    with zipfile.ZipFile(package_file) as source:
+        entries = {info.filename.replace("\\", "/"): info for info in source.infolist()}
+        queries = [name for name in entries if name.lower().endswith(".baq")]
+        flat = [name for name in queries if name.rsplit("/", 1)[0] == PACKAGE_DATA_DIR]
+        if len(flat) != len(queries):
+            summary["status"] = "already_ordered"
+            return summary
+
+        path_by_key: Dict[str, str] = {}
+        label: Dict[str, str] = {}
+        found: Dict[str, List[str]] = {}
+        for path in flat:
+            try:
+                query_id, refs = _read_packaged_query(source.read(entries[path]))
+            except (KeyError, ValueError, ET.ParseError, zipfile.BadZipFile) as exc:
+                raise ValueError(f"Can't read the BAQ in {path}: {exc}") from exc
+            key = query_id.casefold()
+            if key in path_by_key:
+                raise ValueError(f"BAQ {query_id} is in the package twice")
+            path_by_key[key], label[key], found[key] = path, query_id, refs
+
+        needs: Dict[str, Set[str]] = {}
+        for key, refs in found.items():
+            needs[key] = {ref.casefold() for ref in refs} & set(path_by_key) - {key}
+            outside = [ref for ref in refs if ref.casefold() not in path_by_key]
+            if outside:
+                summary["references_outside_package"][label[key]] = outside
+        if not any(needs.values()):
+            return summary
+
+        levels = _dependency_levels(needs)
+        folder = {
+            path_by_key[key].rsplit("/", 1)[1]: f"{number:02d}"
+            for number, level in enumerate(levels, 1)
+            for key in level
+        }
+
+        if PACKAGE_MANIFEST not in entries:
+            raise ValueError("Package has no manifest.xml")
+        manifest = source.read(entries[PACKAGE_MANIFEST]).decode("utf-8")
+        block = PACKAGE_DATA_BLOCK.search(manifest)
+        if not block:
+            raise ValueError("Package manifest has no Database folder")
+        kept, moved = [], {}
+        for line in PACKAGE_FILE_LINE.finditer(block["files"]):
+            name = unescape(line["name"], {"&quot;": '"', "&apos;": "'"})
+            if name in folder:
+                moved[name] = line.group(0)
+            else:
+                kept.append(line.group(0))
+        if set(moved) != set(folder):
+            raise ValueError("Package manifest doesn't list: " + ", ".join(sorted(set(folder) - set(moved))))
+        subfolders = "".join(
+            block["open"].replace(f'"{PACKAGE_DATA_DIR}"', f'"{PACKAGE_DATA_DIR}\\{number:02d}"', 1)
+            + "".join(moved[path_by_key[key].rsplit("/", 1)[1]] for key in level)
+            + block["close"]
+            + block["eol"]
+            for number, level in enumerate(levels, 1)
+        )
+        manifest = (
+            manifest[: block.start()]
+            + subfolders
+            + block["open"]
+            + "".join(kept)
+            + block["close"]
+            + manifest[block.end():]
+        )
+        ET.fromstring(manifest.encode("utf-8"))
+
+        with zipfile.ZipFile(output_file, "w", zipfile.ZIP_DEFLATED) as target:
+            for path, info in entries.items():
+                payload = manifest.encode("utf-8") if path == PACKAGE_MANIFEST else source.read(info)
+                name = info.filename
+                if path in flat:
+                    base = path.rsplit("/", 1)[1]
+                    name = f"{PACKAGE_DATA_DIR}/{folder[base]}/{base}"
+                copied = zipfile.ZipInfo(name, date_time=info.date_time)
+                copied.compress_type = zipfile.ZIP_DEFLATED
+                copied.external_attr = info.external_attr
+                target.writestr(copied, payload)
+
+    summary["status"] = "ordered"
+    summary["levels"] = [[label[key] for key in level] for level in levels]
+    return summary
 
 
 def _export_package_url(base_url: str, company: str, method_name: str) -> str:
@@ -849,12 +997,34 @@ class KineticSolutionService(KineticBaseClient):
         summary["pre_install_ready"] = bool(summary["package_is_zip"] and not summary["errors"])
         return summary
 
+    def _order_downloaded_package(self, package_file: str) -> Dict[str, Any]:
+        """Order a downloaded package's BAQs in place, keeping the package as built beside it.
+
+        A package that can't be ordered is left as built, with the reason in the result.
+        """
+        work_file = f"{package_file}.ordering"
+        try:
+            summary = order_package_queries(package_file, work_file)
+            if summary["status"] == "ordered":
+                stem, ext = os.path.splitext(package_file)
+                as_built = self.resolve_output_path(f"{stem}.as-built{ext}", conflict_resolution="timestamp")
+                os.rename(package_file, as_built)
+                os.replace(work_file, package_file)
+                summary["as_built_file"] = as_built
+            return summary
+        except (ValueError, zipfile.BadZipFile) as exc:
+            return {"status": "failed", "error": str(exc)}
+        finally:
+            if os.path.exists(work_file):
+                os.remove(work_file)
+
     def build_and_download(
         self,
         solution_id: str,
         out_dir: str,
         company: str = "",
         folder: int = 4,
+        order_queries: bool = True,
     ) -> Dict[str, Any]:
         build_result = self.build_solution(solution_id, company=company)
         params = ((build_result.get("result") or {}).get("parameters") or {})
@@ -899,6 +1069,8 @@ class KineticSolutionService(KineticBaseClient):
         if package_artifact:
             build_result["artifact_file"] = package_artifact["local_file"]
             build_result["artifact_server_path"] = package_artifact["server_path"]
+            if order_queries:
+                build_result["baq_order"] = self._order_downloaded_package(package_artifact["local_file"])
 
         # Try to download server-side Validation.txt from the same folder as build artifacts.
         validation_downloaded = False
@@ -1457,7 +1629,9 @@ def main() -> None:
         description=(
             "Runs BuildSolution on the server with the solution's default build settings. With --out-dir it\n"
             "also downloads the built package, build log and validation file, checks the package is a valid\n"
-            "zip with no reported errors (pre_install_ready), and saves the build result JSON there."
+            "zip with no reported errors (pre_install_ready), and saves the build result JSON there.\n"
+            "If BAQs in the package reference each other, the downloaded package is reordered so each\n"
+            "installs after the ones it references; the original is kept as <package>.as-built."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -1474,6 +1648,12 @@ def main() -> None:
         type=int,
         default=4,
         help="FileTransferSvc folder enum for downloading server file (default: 4).",
+    )
+    build_parser.add_argument(
+        "--no-baq-order",
+        dest="baq_order",
+        action="store_false",
+        help="Keep the downloaded package exactly as the server built it.",
     )
 
     install_parser = subparsers.add_parser(
@@ -1595,6 +1775,7 @@ def main() -> None:
                 out_dir=args.out_dir,
                 company=args.company,
                 folder=args.file_folder,
+                order_queries=args.baq_order,
             )
         else:
             result = service.build_solution(args.solution_id, company=args.company)

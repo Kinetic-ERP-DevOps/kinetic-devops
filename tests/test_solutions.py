@@ -1,5 +1,6 @@
 """Unit tests for Solution Workbench backup/recreate helpers."""
 
+import io
 import json
 import os
 import tempfile
@@ -15,6 +16,7 @@ from kinetic_devops.solutions import (
     _collect_text_findings,
     _extract_layer_conflicts,
     _solution_registration_signature,
+    order_package_queries,
     _extract_solution_table_names,
     _extract_dynamic_rows_payload,
     _resolve_hydrate_tables,
@@ -436,6 +438,129 @@ class TestSolutionHelpers(unittest.TestCase):
         self.assertFalse(result["exists_after"])
         self.assertEqual(result["removed_membership"]["detail"], 2)
         self.assertEqual(result["removed_membership"]["package"], 1)
+
+
+def _packaged_query(query_id, references=()):
+    ns = "http://example.com/BAQDesigner"
+    refs = "".join(
+        f"<QueryReferenceDesigner><QueryID>{query_id}</QueryID><RefQueryID>{ref}</RefQueryID></QueryReferenceDesigner>"
+        for ref in references
+    )
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as zf:
+        zf.writestr("BAQVersion", "1.0")
+        zf.writestr(
+            "DynamicQuery",
+            f'<DataSet xmlns="{ns}"><DynamicQueryDesigner><QueryID>{query_id}</QueryID></DynamicQueryDesigner>{refs}</DataSet>',
+        )
+    return data.getvalue()
+
+
+def _write_package(path, queries, unlisted=()):
+    files = {f"Exports_{name}.xml.baq": _packaged_query(name, refs) for name, refs in queries.items()}
+    files["Menu_SAMPLE.xml"] = b"<Menu />"
+    lines = "".join(f'    <File name="{name}" />\r\n' for name in files if name not in unlisted)
+    manifest = (
+        '\ufeff<?xml version="1.0" encoding="utf-8"?>\r\n<AppsBuild solutionID="Sample">\r\n'
+        f'  <Directory name="Database" InstallationOrder="None">\r\n{lines}  </Directory>\r\n'
+        '  <Directory name="">\r\n    <File name="manifest.xml" />\r\n  </Directory>\r\n</AppsBuild>'
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("manifest.xml", manifest.encode("utf-8"))
+        for name, payload in files.items():
+            zf.writestr(f"Database/{name}", payload)
+
+
+class TestPackageQueryOrder(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.package = os.path.join(self.dir, "Sample.cab")
+        self.output = os.path.join(self.dir, "Ordered.cab")
+
+    def _service(self):
+        return KineticSolutionService.__new__(KineticSolutionService)
+
+    def test_each_level_gets_its_own_folder(self):
+        _write_package(self.package, {"Report": ["Lines"], "Lines": ["Input"], "Input": [], "Lookup": []})
+        summary = order_package_queries(self.package, self.output)
+        self.assertEqual(summary["status"], "ordered")
+        self.assertEqual(summary["levels"], [["Input", "Lookup"], ["Lines"], ["Report"]])
+        with zipfile.ZipFile(self.package) as before, zipfile.ZipFile(self.output) as after:
+            manifest = after.read("manifest.xml").decode("utf-8")
+            self.assertEqual(
+                sorted(after.namelist()),
+                [
+                    "Database/01/Exports_Input.xml.baq",
+                    "Database/01/Exports_Lookup.xml.baq",
+                    "Database/02/Exports_Lines.xml.baq",
+                    "Database/03/Exports_Report.xml.baq",
+                    "Database/Menu_SAMPLE.xml",
+                    "manifest.xml",
+                ],
+            )
+            for name in after.namelist():
+                if name != "manifest.xml":
+                    original = "Database/" + name.rsplit("/", 1)[1]
+                    self.assertEqual(after.read(name), before.read(original))
+        self.assertTrue(manifest.startswith("\ufeff<?xml"))
+        self.assertNotIn("\n", manifest.replace("\r\n", ""))
+        folders = ['"Database\\01"', '"Database\\02"', '"Database\\03"', '"Database"']
+        positions = [manifest.index(f"<Directory name={folder}") for folder in folders]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(manifest.count("Exports_Report.xml.baq"), 1)
+        self.assertLess(positions[2], manifest.index("Exports_Report.xml.baq"))
+
+    def test_unrelated_queries_are_left_alone(self):
+        _write_package(self.package, {"One": [], "Two": ["Elsewhere"]})
+        summary = order_package_queries(self.package, self.output)
+        self.assertEqual(summary["status"], "not_needed")
+        self.assertEqual(summary["references_outside_package"], {"Two": ["Elsewhere"]})
+        self.assertFalse(os.path.exists(self.output))
+
+    def test_query_ids_match_regardless_of_case(self):
+        _write_package(self.package, {"Report": ["INPUT"], "Input": []})
+        self.assertEqual(order_package_queries(self.package, self.output)["levels"], [["Input"], ["Report"]])
+
+    def test_ordering_twice_changes_nothing(self):
+        _write_package(self.package, {"Report": ["Input"], "Input": []})
+        order_package_queries(self.package, self.output)
+        again = order_package_queries(self.output, os.path.join(self.dir, "Again.cab"))
+        self.assertEqual(again["status"], "already_ordered")
+
+    def test_loop_is_reported(self):
+        _write_package(self.package, {"One": ["Two"], "Two": ["One"], "Three": []})
+        with self.assertRaisesRegex(ValueError, "loop: one, two"):
+            order_package_queries(self.package, self.output)
+
+    def test_query_missing_from_manifest_is_reported(self):
+        _write_package(self.package, {"Report": ["Input"], "Input": []}, unlisted=["Exports_Input.xml.baq"])
+        with self.assertRaisesRegex(ValueError, "Exports_Input.xml.baq"):
+            order_package_queries(self.package, self.output)
+
+    def test_downloaded_package_is_replaced_and_original_kept(self):
+        _write_package(self.package, {"Report": ["Input"], "Input": []})
+        with open(self.package, "rb") as f:
+            built = f.read()
+        summary = self._service()._order_downloaded_package(self.package)
+        self.assertEqual(summary["status"], "ordered")
+        with open(summary["as_built_file"], "rb") as f:
+            self.assertEqual(f.read(), built)
+        with zipfile.ZipFile(self.package) as zf:
+            self.assertIn("Database/02/Exports_Report.xml.baq", zf.namelist())
+        self.assertEqual(sorted(os.listdir(self.dir)), ["Sample.as-built.cab", "Sample.cab"])
+
+    def test_package_that_cannot_be_ordered_stays_as_built(self):
+        _write_package(self.package, {"One": ["Two"], "Two": ["One"]})
+        with open(self.package, "rb") as f:
+            built = f.read()
+        summary = self._service()._order_downloaded_package(self.package)
+        self.assertEqual(summary["status"], "failed")
+        with open(self.package, "rb") as f:
+            self.assertEqual(f.read(), built)
+        self.assertEqual(os.listdir(self.dir), ["Sample.cab"])
+
 
 
 if __name__ == "__main__":
