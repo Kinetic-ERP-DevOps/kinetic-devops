@@ -833,11 +833,15 @@ class KineticSolutionService(KineticBaseClient):
         src_menu = _first_list_from_payload(source_dynamic.get("Menu") or {})
         src_meta = _first_list_from_payload(source_dynamic.get("MetaUI") or {})
         src_zdt = _first_list_from_payload(source_dynamic.get("ZDataTable") or {})
+        src_baq = _first_list_from_payload(source_dynamic.get("QueryHdr") or {})
+        src_apps = [row for row in src_meta if not str(row.get("LayerName") or "").strip()]
 
         pilot_bp = self._do_element_search("BpDirective", "BpDirective", "", company=company)
         pilot_menu = self._do_element_search("Menu", "Menu", "", company=company)
         pilot_meta = self._do_element_search("KNTCCustLayer", "MetaUI", "KNTCCustLayer", company=company)
         pilot_zdt = self._do_element_search("ZDataTable", "ZDataTable", "", company=company)
+        target_baq = self._do_element_search("BAQ", "QueryHdr", "", company=company) if src_baq else []
+        target_apps = self._do_element_search("KineticApp", "MetaUI", "", company=company) if src_apps else []
 
         selected: List[Dict[str, Any]] = []
 
@@ -857,6 +861,42 @@ class KineticSolutionService(KineticBaseClient):
                     "ApplicationId": None,
                     "KeyOrSysRowID": sys_row_id,
                     "TableName": "BpDirective",
+                    "ElementType": "Data",
+                }
+            )
+
+        # Row IDs differ between environments, so BAQs are matched by query ID. The search covers the
+        # selected company and returns no company column; an ID found more than once is left out.
+        baq_index: Dict[str, List[str]] = {}
+        for row in target_baq:
+            baq_index.setdefault(str(row.get("QueryID") or "").casefold(), []).append(str(row.get("SysRowID") or "").strip())
+        for row in src_baq:
+            matches = baq_index.get(str(row.get("QueryID") or "").casefold()) or []
+            if len(matches) != 1 or not matches[0]:
+                continue
+            sys_row_id = matches[0]
+            selected.append(
+                {
+                    "SysRowID": sys_row_id,
+                    "ApplicationId": None,
+                    "KeyOrSysRowID": sys_row_id,
+                    "TableName": "QueryHdr",
+                    "ElementType": "Data",
+                }
+            )
+
+        # Whole apps and dashboards (no layer name) are listed separately from customization layers.
+        app_ids = {str(row.get("ApplicationId") or "") for row in target_apps}
+        for row in src_apps:
+            app_id = str(row.get("ApplicationId") or "")
+            if not app_id or app_id not in app_ids:
+                continue
+            selected.append(
+                {
+                    "SysRowID": None,
+                    "ApplicationId": app_id,
+                    "KeyOrSysRowID": app_id,
+                    "TableName": "MetaUI",
                     "ElementType": "Data",
                 }
             )

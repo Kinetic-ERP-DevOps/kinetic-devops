@@ -224,6 +224,37 @@ class TestSolutionHelpers(unittest.TestCase):
         self.assertTrue(row["OverrideDirectives"])
         self.assertTrue(flags["replace"])
 
+    def test_rebind_uses_target_ids_for_baqs_and_dashboards(self):
+        source = {
+            "QueryHdr": {"returnObj": {"DynamicTable": [
+                {"Company": "ACME", "QueryID": "SampleQuery", "SysRowID": "source-1"},
+                {"Company": "ACME", "QueryID": "MissingQuery", "SysRowID": "source-2"},
+                {"Company": "ACME", "QueryID": "TwiceQuery", "SysRowID": "source-3"},
+            ]}},
+            "MetaUI": {"returnObj": {"DynamicTable": [
+                {"ApplicationId": "Ice.UIDbd.Sample", "Type": "Dashboard", "LayerName": None},
+                {"ApplicationId": "Ice.UIDbd.Missing", "Type": "Dashboard", "LayerName": None},
+            ]}},
+        }
+        target = {
+            "BAQ": [
+                {"QueryID": "samplequery", "SysRowID": "target-1"},
+                {"QueryID": "TwiceQuery", "SysRowID": "target-2"},
+                {"QueryID": "TwiceQuery", "SysRowID": "target-3"},
+            ],
+            "KineticApp": [{"ApplicationId": "Ice.UIDbd.Sample", "Type": "Dashboard", "LayerName": None}],
+        }
+
+        class StubService:
+            def _do_element_search(self, element_header_id, parent_table_name, bo_method, company=""):
+                return target.get(element_header_id, [])
+
+        rows = KineticSolutionService._build_selected_solution_rows_from_dynamic(StubService(), source)
+        self.assertEqual(
+            [(row["TableName"], row["SysRowID"], row["KeyOrSysRowID"]) for row in rows],
+            [("QueryHdr", "target-1", "target-1"), ("MetaUI", None, "Ice.UIDbd.Sample")],
+        )
+
     def test_recreate_auto_hydrates_when_membership_empty(self):
         with tempfile.TemporaryDirectory() as td:
             backup_path = os.path.join(td, "backup.json")

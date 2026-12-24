@@ -10,6 +10,9 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
 ## [Unreleased]
 
 ### Added
+- `solutions recreate` also links BAQs, and whole Kinetic apps and dashboards, to the target environment's own
+  records. Before, only menus, directives, UD tables and customization layers were looked up there, so a solution
+  with BAQs or dashboards couldn't be rebuilt after being recreated.
 - `solutions build --out-dir` orders BAQs by dependency. When BAQs in a package reference each other, each one is
   placed in a numbered subfolder after the BAQs it references, so the package installs in one pass instead of
   skipping BAQs whose references aren't there yet. The package as built is kept beside it (`.as-built`), and the
