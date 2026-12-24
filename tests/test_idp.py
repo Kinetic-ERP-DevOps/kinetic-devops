@@ -414,6 +414,7 @@ class TestRefreshSession(unittest.TestCase):
         with patch("fcntl.flock" if os.name != "nt" else "msvcrt.locking", side_effect=OSError(errno.EBADF, "Bad fd")):
             self.assertIn("Couldn't lock", self._try(wait=5))
 
+    @unittest.skipIf(os.name == "nt", "POSIX only: on Windows an open lock file can't be removed or replaced")
     def test_lock_on_a_replaced_or_deleted_lock_file_is_taken_again(self):
         """Locked a file that another process meanwhile removed or replaced: let go and lock the one at the path."""
         other = tempfile.NamedTemporaryFile(delete=False)
@@ -434,6 +435,12 @@ class TestRefreshSession(unittest.TestCase):
             self.assertEqual(len(calls), 3)
         finally:
             os.remove(other.name)
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_windows_lock_skips_the_replaced_file_check(self):
+        """On Windows os.open doesn't share delete access, so the replaced-file re-check is skipped (b0f8ef6)."""
+        with patch.object(idp.os, "stat", side_effect=AssertionError("os.stat must not be called on Windows")):
+            self.assertEqual(self._try(), "locked")
 
     def test_slow_holder_is_never_taken_over(self):
         """Review finding #10: a holder older than the stale limit was taken over, and its clean-up then deleted
