@@ -9,9 +9,11 @@ import os
 import re
 import subprocess
 import tempfile
+import tomllib
 import unittest
 import urllib.error
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[1]
@@ -160,6 +162,70 @@ class TestSyncVersionCompare(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.vkey("not a version")
         self.assertFalse(self.at_least("2024-01-01-weird", "1.0"))
+
+
+class TestSyncVulnerabilityAudit(unittest.TestCase):
+    """pip-audit refused the runner's shared cache folder, and the failed audit then passed as "no vulnerabilities"."""
+
+    LOCK = '[[package]]\nname = "demo"\nversion = "%s"\n'
+
+    def load(self, run):
+        problems, notes = [], []
+        ns = sync_defs("locked_versions", "audit", "vuln_changes", problems=problems, notes=notes,
+                       tempfile=tempfile, tomllib=tomllib)
+        ns["subprocess"] = SimpleNamespace(run=run)
+        return ns, problems, notes
+
+    @staticmethod
+    def answers(vulns_by_version):
+        """A pip-audit that knows these versions and fails, with no JSON, on any other."""
+        def run(cmd, input, **kw):
+            version = input.split("==")[1].strip()
+            if version not in vulns_by_version:
+                return SimpleNamespace(stdout="", stderr="Traceback\nPermissionError: /cache, writable by another user\n")
+            vulns = [{"id": i} for i in vulns_by_version[version]]
+            return SimpleNamespace(stdout=json.dumps({"dependencies": [
+                {"name": "demo", "version": version, "vulns": vulns}]}), stderr="")
+        return run
+
+    def test_audit_uses_its_own_empty_cache_folder(self):
+        seen = []
+
+        def run(cmd, **kw):
+            d = cmd[cmd.index("--cache-dir") + 1]
+            seen.append((d, os.path.isdir(d), os.listdir(d)))
+            return SimpleNamespace(stdout='{"dependencies": []}', stderr="")
+        ns, _, _ = self.load(run)
+        self.assertEqual(ns["audit"](self.LOCK % "1"), {})
+        self.assertEqual(seen[0][1:], (True, []))
+        self.assertFalse(os.path.exists(seen[0][0]))
+
+    def test_failed_audit_is_unknown_not_clean(self):
+        ns, _, notes = self.load(self.answers({}))
+        self.assertIsNone(ns["audit"](self.LOCK % "1"))
+        self.assertEqual(notes, ["pip-audit gave no result: PermissionError: /cache, writable by another user"])
+
+    def test_changed_lock_refuses_when_either_audit_fails(self):
+        for known in ({}, {"1": []}, {"2": []}):
+            with self.subTest(known=known):
+                ns, problems, _ = self.load(self.answers(known))
+                introduced, fixed, _ = ns["vuln_changes"](self.LOCK % "1", self.LOCK % "2")
+                self.assertEqual((introduced, fixed), ({}, {}))
+                self.assertEqual(len(problems), 1, problems)
+                self.assertIn("can't check", problems[0])
+
+    def test_unchanged_lock_does_not_refuse_when_the_audit_fails(self):
+        ns, problems, notes = self.load(self.answers({}))
+        self.assertEqual(ns["vuln_changes"](self.LOCK % "1", self.LOCK % "1"), ({}, {}, None))
+        self.assertEqual(problems, [])
+        self.assertEqual(len(notes), 1, notes)
+
+    def test_introduced_and_fixed(self):
+        ns, problems, notes = self.load(self.answers({"1": ["OLD", "BOTH"], "2": ["BOTH", "NEW"]}))
+        introduced, fixed, after = ns["vuln_changes"](self.LOCK % "1", self.LOCK % "2")
+        self.assertEqual((introduced, fixed), ({"NEW": "demo 2"}, {"OLD": "demo 1"}))
+        self.assertEqual(set(after), {"BOTH", "NEW"})
+        self.assertEqual((problems, notes), ([], []))
 
 
 class FakeResponse:
