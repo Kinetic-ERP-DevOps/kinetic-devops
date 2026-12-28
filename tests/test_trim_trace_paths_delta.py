@@ -556,29 +556,39 @@ class TestModeMatrix(unittest.TestCase):
             args = trim_trace_paths.parse_args()
         return args, err.getvalue()
 
-    def test_deprecated_redact_mode_maps_to_mode_and_warns(self):
-        """0.2.0.0a8 scripts keep working: --redact-mode picks the mode with the same redaction profile."""
-        for value, mode, profile in (("aggressive", "trim", "aggressive"), ("context-only", "trim-context", "context-only")):
-            args, err = self._parse("--redact-mode", value)
-            self.assertEqual(args.mode, mode)
-            self.assertIn("deprecated", err)
-            self.assertIn(f"--mode {mode}", err)
-            self.assertFalse(hasattr(args, "redact_mode"))
-            _, redact_mode = trim_trace_paths.apply_mode_defaults(args)
-            self.assertEqual(redact_mode, profile)
+    def _refused(self, *argv):
+        err = io.StringIO()
+        with patch("sys.argv", ["trim_trace_paths.py", "trace.json", *argv]), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as stop:
+                trim_trace_paths.parse_args()
+        self.assertEqual(stop.exception.code, 2)
+        return err.getvalue()
 
-    def test_deprecated_redact_mode_with_matching_mode_is_fine(self):
-        args, _ = self._parse("--mode", "trim-context", "--redact-mode", "context-only")
-        self.assertEqual(args.mode, "trim-context")
+    def test_removed_redact_mode_names_the_replacement(self):
+        for value, mode in (("aggressive", "trim"), ("context-only", "trim-context")):
+            self.assertIn(f"use --mode {mode}", self._refused("--redact-mode", value))
+            self.assertIn(f"use --mode {mode}", self._refused(f"--redact-mode={value}"))
+        self.assertIn("use --mode", self._refused("--redact-mode", "other"))
 
-    def test_deprecated_redact_mode_conflicting_with_mode_is_an_error(self):
-        with self.assertRaises(SystemExit):
-            self._parse("--mode", "redact-only", "--redact-mode", "aggressive")
+    def test_switches_take_no_value(self):
+        """They demanded one, so a file name after the switch was taken as its value and never processed."""
+        for flag, dest in (("--in-place", "in_place"), ("--pretty", "pretty"), ("--no-backup", "no_backup")):
+            with self.subTest(flag=flag):
+                args, _ = self._parse(flag)
+                self.assertIs(getattr(args, dest), True)
+                self.assertIn(flag, args._explicit_flags)
+                self.assertIs(getattr(self._parse()[0], dest), False)
+                with patch("sys.argv", ["trim_trace_paths.py", flag, "a.json", "b.json"]):
+                    self.assertEqual(trim_trace_paths.parse_args().inputs, ["a.json", "b.json"])
 
-    def test_no_warning_without_redact_mode(self):
-        args, err = self._parse("--mode", "trim-context")
-        self.assertEqual((args.mode, err), ("trim-context", ""))
-        self.assertIn("--mode", args._explicit_flags)
+    def test_abbreviated_flags_count_as_given(self):
+        args, _ = self._parse("--mode", "redact-only", "--out", "custom")
+        args, _ = trim_trace_paths.apply_mode_defaults(args)
+        self.assertEqual(args.out_dir, "custom")
+
+    def test_redact_inplace_refuses_an_output_folder(self):
+        for flag in ("--out-dir", "--out"):
+            self.assertIn("redact-only", self._refused("--mode", "redact-inplace", flag, "X"))
 
     def test_redact_inplace_bundle_applies_defaults(self):
         import argparse

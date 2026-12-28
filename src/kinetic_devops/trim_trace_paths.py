@@ -327,10 +327,8 @@ MODE_MATRIX: dict[str, dict[str, Any]] = {
     },
 }
 
-# --redact-mode, the 0.2.0.0a8 flag the --mode matrix replaced: kept as a deprecated alias (prints a warning) so
-# existing scripts keep working until a breaking release removes it. Each value maps to the mode with the same
-# redaction profile and nothing else, so the behaviour is unchanged.
-REDACT_MODE_ALIASES = {"aggressive": "trim", "context-only": "trim-context"}
+# --redact-mode, the 0.2.0.0a8 flag the --mode matrix replaced, is gone: giving it is an error naming the new mode.
+REMOVED_REDACT_MODES = {"aggressive": "trim", "context-only": "trim-context"}
 
 # Flags a mode may override, with the legacy CLI default used when neither the
 # user nor the mode specifies the flag.
@@ -345,10 +343,13 @@ _MODE_FLAG_FALLBACKS: dict[str, Any] = {
 class _ExplicitStoreTrue(argparse.Action):
     """store_true that also records the flag on ns._explicit_flags."""
 
+    def __init__(self, option_strings, dest, default=False, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=default, **kwargs)
+
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values, option_string=None):
         explicit = set(getattr(namespace, "_explicit_flags", set()))
         if option_string is not None:
-            explicit.add(option_string)
+            explicit.add(self.option_strings[0])   # the full name, also when abbreviated
         setattr(namespace, "_explicit_flags", explicit)
         setattr(namespace, self.dest, True)
 
@@ -359,9 +360,14 @@ class _ExplicitStore(argparse.Action):
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values, option_string=None):
         explicit = set(getattr(namespace, "_explicit_flags", set()))
         if option_string is not None:
-            explicit.add(option_string)
+            explicit.add(self.option_strings[0])   # the full name, also when abbreviated
         setattr(namespace, "_explicit_flags", explicit)
         setattr(namespace, self.dest, values)
+
+
+class _RemovedRedactMode(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values, option_string=None):
+        parser.error(f"--redact-mode was removed; use --mode {REMOVED_REDACT_MODES.get(values, '(see --help)')}")
 
 
 @dataclass
@@ -535,15 +541,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Composable mode bundle (explicit flags override mode defaults): "
             "trim (aggressive redaction profile, default), trim-context (context-only drops), "
-            "redact-inplace (sensitive-values redaction; in place, no backup, pretty), "
+            "redact-inplace (sensitive-values redaction; in place, no backup, pretty; not with --out-dir), "
             "redact-only (sensitive-values redaction; writes to --out-dir redacted/)."
         ),
     )
     parser.add_argument(
         "--redact-mode",
-        choices=sorted(REDACT_MODE_ALIASES),
-        default=None,
-        help="Deprecated, use --mode: aggressive = --mode trim, context-only = --mode trim-context.",
+        action=_RemovedRedactMode,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--call-context-policy",
@@ -613,15 +619,9 @@ def parse_args() -> argparse.Namespace:
         help="Redact delta old/new values by default; use --no-delta-redact-values to expose truncated values.",
     )
     args = parser.parse_args()
-    if args.redact_mode is not None:
-        mode = REDACT_MODE_ALIASES[args.redact_mode]
-        if "--mode" in getattr(args, "_explicit_flags", set()) and args.mode != mode:
-            parser.error(f"--redact-mode {args.redact_mode} means --mode {mode}, but --mode {args.mode} was given; "
-                         "use --mode only")
-        print(f"warning: --redact-mode is deprecated and will be removed in a later breaking release; "
-              f"use --mode {mode}", file=sys.stderr)
-        args.mode = mode
-    del args.redact_mode
+    if MODE_MATRIX[args.mode].get("in_place") and "--out-dir" in getattr(args, "_explicit_flags", set()):
+        parser.error(f"--mode {args.mode} overwrites the source files, so --out-dir can't be used with it; "
+                     "use --mode redact-only to write redacted copies")
     return args
 
 
