@@ -16,7 +16,7 @@ Env: GH_REPO (owner/name), GH_TOKEN (fine-grained, this repo: Contents/Pull requ
 checks, Dependabot alerts, secret-scanning alerts, security advisories R; no Workflows), TAG, SYNC_TEST_CMD,
 RUN_URL. Exit 1 = promotion refused (reasons printed and in the job summary).
 """
-import json, os, re, subprocess, sys, tomllib, urllib.error, urllib.parse, urllib.request
+import json, os, re, subprocess, sys, tempfile, tomllib, urllib.error, urllib.parse, urllib.request
 
 E = os.environ
 REPO, TOKEN, TAG = E["GH_REPO"], E.get("GH_TOKEN", ""), E["TAG"]
@@ -173,18 +173,38 @@ def outgoing(upstream="github/main"):
 
 
 def audit(lock_text):
-    """Vulnerability IDs (pip-audit, OSV/PyPI advisories) for the packages pinned in a uv.lock."""
+    """Vulnerability IDs (pip-audit, OSV/PyPI advisories) for the packages pinned in a uv.lock.
+
+    None when pip-audit gave no answer: that is unknown, not clean."""
     vers = locked_versions(lock_text)
     if not vers:
         return {}
     reqs = "\n".join(f"{n}=={v}" for n, v in vers.items())
-    out = subprocess.run(["uvx", "--quiet", "pip-audit", "--no-deps", "--disable-pip", "-r", "/dev/stdin", "-f", "json",
-                          "--progress-spinner", "off"], input=reqs, capture_output=True, text=True)
+    # Its own cache folder: pip-audit refuses to run when ~/.cache is writable by other users, as in some runner images.
+    with tempfile.TemporaryDirectory() as cache:
+        out = subprocess.run(["uvx", "--quiet", "pip-audit", "--no-deps", "--disable-pip", "-r", "/dev/stdin", "-f", "json",
+                              "--progress-spinner", "off", "--cache-dir", cache], input=reqs, capture_output=True, text=True)
     try:
         deps = json.loads(out.stdout).get("dependencies", [])
     except Exception:
-        notes.append("pip-audit gave no result: " + (out.stderr.strip()[-200:] or "?")); return {}
+        notes.append("pip-audit gave no result: " + ((out.stderr.strip().splitlines() or ["?"])[-1][-200:])); return None
     return {v["id"]: f"{d['name']} {d['version']}" for d in deps for v in d.get("vulns", [])}
+
+
+def vuln_changes(lock_main, lock_branch):
+    """(introduced, fixed, after) between two uv.lock texts; after is None when the branch's audit gave no answer.
+
+    A changed lock that can't be audited refuses promotion, like the other guards. An unchanged one introduces
+    nothing, so there a failed audit is only a note."""
+    after = audit(lock_branch)
+    if lock_main == lock_branch:
+        return {}, {}, after
+    before = audit(lock_main)
+    if before is None or after is None:
+        problems.append("can't check the changed uv.lock for vulnerable dependencies, so promotion is refused (see Notes)")
+        return {}, {}, after
+    return ({k: v for k, v in after.items() if k not in before},
+            {k: v for k, v in before.items() if k not in after}, after)
 
 
 if E.get("SYNC_EVENT") == "workflow_dispatch":
@@ -337,9 +357,7 @@ lock_main = sh("git", "show", "github/main:uv.lock", check=False)
 lock_branch = open("uv.lock").read() if os.path.exists("uv.lock") else ""
 vuln_lines = []
 if lock_branch:
-    before, after = audit(lock_main), audit(lock_branch)
-    introduced = {k: v for k, v in after.items() if k not in before}
-    fixed = {k: v for k, v in before.items() if k not in after}
+    introduced, fixed, after = vuln_changes(lock_main, lock_branch)
     if introduced:
         problems.append("introduces vulnerable dependencies: " + ", ".join(f"{k} ({v})" for k, v in introduced.items()))
     vuln_lines += [f"Fixes {k} ({v})" for k, v in fixed.items()]
@@ -352,8 +370,8 @@ if lock_branch:
         have = vers.get(pkg)
         if have and patched.get("identifier") and at_least(have, patched["identifier"]):
             vuln_lines.append(f"Resolves Dependabot alert #{a['number']} ({pkg} {have} >= {patched['identifier']})")
-        local = {v.split()[0].lower() for v in after.values()}
-        if pkg not in local and not (have and patched.get("identifier") and at_least(have, patched["identifier"])):
+        local = {v.split()[0].lower() for v in (after or {}).values()}
+        if after is not None and pkg not in local and not (have and patched.get("identifier") and at_least(have, patched["identifier"])):
             notes.append(f"Dependabot alert #{a['number']} ({pkg}) not seen by pip-audit")
 
 # 3. tests

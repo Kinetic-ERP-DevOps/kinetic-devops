@@ -158,6 +158,9 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
   will be removed in a later breaking release. Giving it together with a different `--mode` is an error.
 
 ### Fixed
+- The Forgejo sync's vulnerability check was skipped, with only a note, on runners whose `~/.cache` is writable by
+  other users: `pip-audit` refuses that folder. It now gets its own cache folder. A failed audit no longer counts
+  as "no vulnerabilities": if the branch changes `uv.lock`, the sync refuses.
 - `analysis diff` and the Forgejo `ai-review` action: a stream that ended with neither `data: [DONE]` nor a
   `finish_reason` (a dropped connection) was returned as a complete answer. Because the verdict comes first,
   an answer cut off after `VERDICT: GO` became a GO review with no analysis and no error. Both readers now
