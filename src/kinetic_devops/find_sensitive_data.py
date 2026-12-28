@@ -3,6 +3,7 @@ import base64
 import binascii
 import re
 import argparse
+import hashlib
 import sys
 import subprocess
 import zipfile
@@ -245,9 +246,7 @@ def _should_report_generic_base64(
 # With a list: more matches of a kind than listed and all of that kind are reported (the scan can't tell which one
 # is new); fewer is a notice; a kind that isn't listed is reported; a list that can't be read is a finding itself.
 # Keyring and --custom-pattern matches are never hidden: allow an exact spelling in the site file instead.
-# A marker can't be added to lines already committed to history. For git-history/diff/commit/stash scans,
-# KNOWN_PATTERN_FALSE_POSITIVES below covers already-committed false positives by (pattern, path) instead, so a
-# real secret of any *other* pattern type in these files is still caught.
+# A marker can't be added to a line that is already in history: KNOWN_COMMITTED_LINES below is for those.
 SUPPRESS_MARKER = "kd-sensitive-scan-ignore-line"
 GUESS_PATTERNS = frozenset({"GENERIC_BASE64_32", "GENERIC_HEX_32"})
 BAD_MARKER = "BAD_IGNORE_MARKER"
@@ -255,13 +254,45 @@ MARKER_COUNT_NOTICE = "NOTICE_IGNORE_MARKER_COUNT"
 MARKER_RE = re.compile(r'(?:#|//|--|/\*|;)\s*' + re.escape(SUPPRESS_MARKER) + r'(?![\w-])(\[[^\]]*\]?)?')
 MARKER_ENTRY_RE = re.compile(r'\s*([A-Za-z0-9_]+)(?:\s+(\d+))?\s*')
 
-KNOWN_PATTERN_FALSE_POSITIVES: Dict[str, set] = {
-    "PRIVATE_KEY_BLOCK": {
-        "src/kinetic_devops/find_sensitive_data.py",
-        "kinetic_devops/find_sensitive_data.py",  # path before the src/ layout, still in history
-        "tests/test_sensitive_data_scan_exclusions.py",
-    },
-}
+# False positives already in history, one line of code each: "fingerprint pattern path reason". The fingerprint
+# (line_fingerprint) covers the pattern, the path and the exact line but not the commit, so it survives a rebase or
+# squash, and the same line edited or in another file is reported again. Used by --history and --commit only; a
+# new line needs a marker. --fingerprints prints the values. Never add a line that holds, or held, anything real:
+# a hash of a short value can be guessed. Keyring and custom patterns are refused.
+KNOWN_COMMITTED_LINES_TEXT = """
+f4c243ca58ce6bd717302a3b33fed39c1b04a108b2eb0990670680c647c6cff2 PRIVATE_KEY_BLOCK kinetic_devops/find_sensitive_data.py pattern definition
+19e4f48d04a2b2b4a336653033c5a46af679f75933435aed3a3b79f3235c382b GENERIC_BASE64_32 kinetic_devops/find_sensitive_data.py argparse flag name
+ea539d3df2abe418ed0bccfb002d3a1a24ac1d5278d650a1278b01ff92e68ee7 PRIVATE_KEY_BLOCK tests/test_sensitive_data_scan_exclusions.py pattern fixture
+c1fe262adbd3f0d977477939a17433b462f6dc5c06e43ffcf0543afb20035456 PRIVATE_KEY_BLOCK tests/test_sensitive_data_scan_exclusions.py fixture data
+ae209f384589da32edbbc4f4012024bf8fc6832b1c56b090dfb35cb5109da3fd PRIVATE_KEY_BLOCK tests/test_sensitive_data_scan_exclusions.py fixture data
+a0ac1b163eeadd7959d0ab4ffcbf4847ea0c76f79a491ee908bf79f83346623e PRIVATE_KEY_BLOCK tests/test_sensitive_data_scan_exclusions.py fixture data
+d1fd3e0ffa861bb082d556a8fb7b38f5c320677daba9092e973bf92de176e788 PRIVATE_KEY_BLOCK tests/test_sensitive_data_scan_exclusions.py fixture data
+f9f8c2a7691a0196ddfc4c6e310b59da829410878d9545d03937be8961e996a1 PRIVATE_KEY_BLOCK tests/test_sensitive_data_scan_exclusions.py fixture data
+"""
+
+
+def line_fingerprint(pattern_name: str, path: str, line: str) -> str:
+    """Commit-independent ID of one pattern on one exact line of one file (line ending left out)."""
+    text = "\0".join((pattern_name, path.replace("\\", "/"), line.rstrip("\r\n")))
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _load_known_lines(text: str) -> Dict[str, Tuple[str, str, str]]:
+    """{fingerprint: (pattern, path, reason)}; ValueError on an entry that can't be used."""
+    known: Dict[str, Tuple[str, str, str]] = {}
+    for number, entry in enumerate(filter(None, (e.strip() for e in text.splitlines())), 1):
+        fields = entry.split(None, 3)
+        if len(fields) != 4 or not re.fullmatch(r"[0-9a-f]{64}", fields[0]):
+            raise ValueError(f"known line {number}: expected 'fingerprint pattern path reason'")
+        if fields[1] not in GENERIC_PATTERNS:
+            raise ValueError(f"known line {number}: only the scanner's own patterns can be listed")
+        if fields[0] in known:
+            raise ValueError(f"known line {number}: listed twice")
+        known[fields[0]] = (fields[1], fields[2], fields[3])
+    return known
+
+
+KNOWN_COMMITTED_LINES = _load_known_lines(KNOWN_COMMITTED_LINES_TEXT)
 
 
 # Exact, case-sensitive spellings that are let through even though a pattern matches them. Patterns match
@@ -291,14 +322,6 @@ def load_allowed_matches(path: Optional[str] = None) -> frozenset:
     if not isinstance(values, list):
         raise ValueError(f'"{SITE_FILE_ALLOW_KEY}" in {source} must be a list of exact spellings')
     return frozenset(str(v).strip() for v in values if str(v).strip())
-
-
-def _is_known_pattern_false_positive(pattern_name: str, path: str) -> bool:
-    paths = KNOWN_PATTERN_FALSE_POSITIVES.get(pattern_name)
-    if not paths:
-        return False
-    normalized = _normalize_path_for_match(path)
-    return any(normalized == p or normalized.endswith(f"/{p}") for p in paths)
 
 
 def _parse_marker(line: str) -> Optional[Dict[str, Any]]:
@@ -346,7 +369,7 @@ def _raw_line_matches(
     patterns: Dict[str, re.Pattern],
     generic_base64_options: Dict[str, Any] | None = None,
 ) -> List[Tuple[str, str]]:
-    """Every match on the line, before ignore markers and known false positives."""
+    """Every match on the line, before ignore markers."""
     matches: List[Tuple[str, str]] = []
     options = generic_base64_options or {}
     for pattern_name, regex in patterns.items():
@@ -365,10 +388,8 @@ def _collect_line_matches(
     line: str,
     patterns: Dict[str, re.Pattern],
     generic_base64_options: Dict[str, Any] | None = None,
-    path: str = "",
 ) -> List[Tuple[str, str]]:
-    known = {n for n in patterns if path and _is_known_pattern_false_positive(n, path)}
-    findings = [m for m in _raw_line_matches(line, patterns, generic_base64_options) if m[0] not in known]
+    findings = _raw_line_matches(line, patterns, generic_base64_options)
     marker = _parse_marker(line)
     if marker is None:
         return findings
@@ -378,7 +399,7 @@ def _collect_line_matches(
         return [m for m in findings if m[0] not in GUESS_PATTERNS]
     messages = []
     for name, expected in marker["expected"].items():
-        if name in known or name not in patterns:   # not looked for here, so the count says nothing
+        if name not in patterns:   # not looked for here, so the count says nothing
             continue
         count = sum(1 for m in findings if m[0] == name)
         if count <= expected:
@@ -386,6 +407,27 @@ def _collect_line_matches(
         if count < expected:
             messages.append((MARKER_COUNT_NOTICE, f"expected {expected} {name}, found {count}"))
     return messages + findings
+
+
+def _collect_committed_matches(
+    line: str,
+    patterns: Dict[str, re.Pattern],
+    generic_base64_options: Dict[str, Any] | None,
+    path: str,
+    fingerprints: Optional[Dict[str, Tuple[str, str]]] = None,
+) -> List[Tuple[str, str]]:
+    """Matches on a line already in history, without KNOWN_COMMITTED_LINES. The fingerprints of the rest are added
+    to `fingerprints`, if given, for the scanner's own patterns only."""
+    findings = []
+    for name, matched_text in _collect_line_matches(line, patterns, generic_base64_options):
+        if name in GENERIC_PATTERNS:
+            fingerprint = line_fingerprint(name, path, line)
+            if fingerprint in KNOWN_COMMITTED_LINES:
+                continue
+            if fingerprints is not None:
+                fingerprints[fingerprint] = (name, path)
+        findings.append((name, matched_text))
+    return findings
 
 
 def _git_finding_text(pattern_name: str, matched_text: str, content: str) -> str:
@@ -463,7 +505,7 @@ def scan_zip_archive(
                         text_file = io.TextIOWrapper(f, encoding='utf-8', errors='ignore')
                         for i, line in enumerate(text_file, 1):
                             if len(line) > 500: continue
-                            for pattern_name, matched_text in _collect_line_matches(line, patterns, generic_base64_options, path=member.filename):
+                            for pattern_name, matched_text in _collect_line_matches(line, patterns, generic_base64_options):
                                 findings.append((f"{zip_path}!{member.filename}", i, pattern_name, matched_text))
                 except Exception:
                     pass
@@ -547,6 +589,7 @@ def scan_git_history(
     exclude_dirs: set,
     include_path: str = ".",
     generic_base64_options: Dict[str, Any] | None = None,
+    fingerprints: Optional[Dict[str, Tuple[str, str]]] = None,
 ) -> List[Tuple[str, int, str, str]]:
     """Scans git history (patches) for sensitive data."""
     findings = []
@@ -576,7 +619,8 @@ def scan_git_history(
                 continue
                 
             content = line[1:]
-            for pattern_name, matched_text in _collect_line_matches(content, patterns, generic_base64_options, path=current_file):
+            for pattern_name, matched_text in _collect_committed_matches(
+                    content, patterns, generic_base64_options, current_file, fingerprints):
                 findings.append((f"COMMIT: {current_commit} ({current_file})", 0, pattern_name, _git_finding_text(pattern_name, matched_text, content)))
                     
         process.wait()
@@ -626,7 +670,7 @@ def scan_git_diff(
                     continue
                 content = line[1:]
                 if len(content) > 500: continue
-                for pattern_name, matched_text in _collect_line_matches(content, patterns, generic_base64_options, path=current_file):
+                for pattern_name, matched_text in _collect_line_matches(content, patterns, generic_base64_options):
                     findings.append((f"DIFF ({diff_type}): {current_file}", 0, pattern_name, _git_finding_text(pattern_name, matched_text, content)))
         process.wait()
         if process.returncode != 0:
@@ -645,6 +689,7 @@ def scan_git_commit(
     exclude_dirs: set,
     include_path: str = ".",
     generic_base64_options: Dict[str, Any] | None = None,
+    fingerprints: Optional[Dict[str, Tuple[str, str]]] = None,
 ) -> List[Tuple[str, int, str, str]]:
     """Scans a specific git commit for sensitive data."""
     findings = []
@@ -668,7 +713,8 @@ def scan_git_commit(
                     continue
                 content = line[1:]
                 if len(content) > 500: continue
-                for pattern_name, matched_text in _collect_line_matches(content, patterns, generic_base64_options, path=current_file):
+                for pattern_name, matched_text in _collect_committed_matches(
+                    content, patterns, generic_base64_options, current_file, fingerprints):
                     findings.append((f"COMMIT: {commit_hash[:7]} ({current_file})", 0, pattern_name, _git_finding_text(pattern_name, matched_text, content)))
         process.wait()
         if process.returncode != 0:
@@ -721,7 +767,7 @@ def scan_git_stashes(
                         continue
                     content = line[1:]
                     if len(content) > 500: continue
-                    for pattern_name, matched_text in _collect_line_matches(content, patterns, generic_base64_options, path=current_file):
+                    for pattern_name, matched_text in _collect_line_matches(content, patterns, generic_base64_options):
                         findings.append((f"STASH: {stash_ref} ({current_file})", 0, pattern_name, _git_finding_text(pattern_name, matched_text, content)))
             process.wait()
             if process.returncode != 0:
@@ -759,7 +805,7 @@ def find_sensitive_data(
                     if marked is not None and _parse_marker(line):
                         marked.append((file_path, i, line))
 
-                    for pattern_name, matched_text in _collect_line_matches(line, all_patterns, generic_base64_options, path=file_path):
+                    for pattern_name, matched_text in _collect_line_matches(line, all_patterns, generic_base64_options):
                         findings.append((file_path, i, pattern_name, matched_text))
         except Exception:
             pass
@@ -837,8 +883,12 @@ def main():
     parser.add_argument("--commit", help="Scan a specific git commit hash.")
     parser.add_argument("--git-stash", action="store_true", help="Scan all git stashes.")
     parser.add_argument("--fail-on-findings", action="store_true", help="Exit with code 1 when findings are detected.")
+    parser.add_argument("--fingerprints", action="store_true",
+                        help="With --history or --commit: also print the fingerprint of each finding, for "
+                             "KNOWN_COMMITTED_LINES. Keyring and custom patterns get none.")
     parser.add_argument("--list-ignored", action="store_true",
-                        help="List the lines with an ignore marker, what each marker hides and its reason, then exit "
+                        help="List the lines with an ignore marker, what each marker hides and its reason, and the "
+                             "known lines in history, then exit "
                              "(no git scans). With --fail-on-findings, exit 1 if a marker is bad or has no reason.")
     args = parser.parse_args()
 
@@ -926,11 +976,15 @@ def main():
     if args.list_ignored:
         print("\nLines with an ignore marker (what it hides, reason):")
         all_good = list_ignored_lines(marked, all_patterns, generic_base64_options)
+        print(f"\nKnown lines in history (--history and --commit skip them): {len(KNOWN_COMMITTED_LINES)}")
+        for fingerprint, (name, path, reason) in KNOWN_COMMITTED_LINES.items():
+            print(f"  {fingerprint[:12]}  {name}  {path}  {reason}")
         return 1 if args.fail_on_findings and not all_good else 0
     if marked:
         print(f"Ignored by marker: {len(marked)} line{'' if len(marked) == 1 else 's'} (--list-ignored shows them)")
 
     scan_failures = []
+    fingerprints: Dict[str, Tuple[str, str]] = {}
 
     def _run_git_scan(fn, *fn_args, **fn_kwargs):
         try:
@@ -947,6 +1001,7 @@ def main():
             exclude_dirs=explicit_excludes,
             include_path=args.path,
             generic_base64_options=generic_base64_options,
+            fingerprints=fingerprints,
         )
 
     if args.diff:
@@ -980,6 +1035,7 @@ def main():
             exclude_dirs=explicit_excludes,
             include_path=args.path,
             generic_base64_options=generic_base64_options,
+            fingerprints=fingerprints,
         )
 
     if args.git_stash:
@@ -991,6 +1047,11 @@ def main():
             include_path=args.path,
             generic_base64_options=generic_base64_options,
         )
+
+    if args.fingerprints:
+        print("\nFingerprints (only for a confirmed false positive):")
+        for fingerprint, (name, path) in fingerprints.items():
+            print(f"  {fingerprint} {name} {path}")
 
     if scan_failures and args.fail_on_findings:
         print(f"\n❌ {len(scan_failures)} requested scan(s) could not complete; failing closed.")

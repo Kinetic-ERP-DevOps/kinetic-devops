@@ -27,6 +27,9 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
   can't be read or gives no reason. A normal scan now says how many lines are marked.
 - Ignore markers can name what they hide, with a count: `[PRIVATE_KEY_BLOCK 2,GENERIC_BASE64_32]` after the marker
   (1 if left out). More matches than listed are reported; fewer print a notice; a list that can't be read fails.
+- False positives already in git history are allowed by line fingerprint (pattern, path and exact line, not the
+  commit), so they survive a rebase and an edited line is reported again. This replaces allowing a pattern for a
+  whole file. `find_sensitive_data --history --fingerprints` prints them; `--list-ignored` lists the known ones.
 - `find_sensitive_data` lets through exact, case-sensitive spellings listed under `"sensitive_scan_allow"` in
   the local site file (`$KINETIC_TRACE_REDACTIONS`, else `~/.kinetic-devops/trace_redactions.json`).
   Patterns still match regardless of case, so a sensitive match that is also an ordinary word can be allowed

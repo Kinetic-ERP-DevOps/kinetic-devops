@@ -73,11 +73,6 @@ class TestNamedMarker(unittest.TestCase):
         without = {k: v for k, v in PATTERNS.items() if k != "GENERIC_BASE64_32"}
         self.assertEqual(names(f"{B64}  {MARK}[GENERIC_BASE64_32]: fixture", without), [])
 
-    def test_known_false_positive_paths_do_not_make_a_marker_stale(self):
-        line = f"{KEY}  {MARK}[PRIVATE_KEY_BLOCK]: fixture"
-        got = fsd._collect_line_matches(line, PATTERNS, path="tests/test_sensitive_data_scan_exclusions.py")
-        self.assertEqual(got, [])
-
     def test_two_markers_on_one_line_are_bad(self):
         line = f"{KEY}  {MARK}[PRIVATE_KEY_BLOCK]: a {MARK}: b"
         self.assertEqual(names(line), [fsd.BAD_MARKER, "PRIVATE_KEY_BLOCK"])
@@ -98,6 +93,62 @@ class TestBadMarker(unittest.TestCase):
         """A longer word, or the bare name in a string or in prose, isn't a comment marker."""
         self.assertEqual(names(f'SUPPRESS = "{fsd.SUPPRESS_MARKER}"'), [])
         self.assertEqual(names(f'{KEY} "{fsd.SUPPRESS_MARKER}"'), ["PRIVATE_KEY_BLOCK"])
+
+
+class TestKnownCommittedLines(unittest.TestCase):
+    PATH = "src/x.py"
+
+    def scan(self, fn, lines, known=(), path=PATH, **kw):
+        class Popen:
+            returncode = 0
+            stdout = iter([f"diff --git a/{path} b/{path}\n", *(f"+{line}\n" for line in lines)])
+
+            def wait(self):
+                return 0
+
+        entries = {fsd.line_fingerprint(n, p, line): (n, p, "fixture") for n, p, line in known}
+        args = {"scan_git_history": (".", PATTERNS), "scan_git_commit": (".", "abc1234", PATTERNS),
+                "scan_git_diff": (".", PATTERNS)}[fn]
+        with patch.object(fsd.subprocess, "Popen", return_value=Popen()), \
+             patch.object(fsd, "KNOWN_COMMITTED_LINES", entries), contextlib.redirect_stdout(io.StringIO()):
+            return [f[2] for f in getattr(fsd, fn)(*args, exclude_dirs=set(), **kw)]
+
+    def test_known_line_is_skipped_in_history_and_commit_scans(self):
+        for fn in ("scan_git_history", "scan_git_commit"):
+            with self.subTest(fn=fn):
+                self.assertEqual(self.scan(fn, [KEY], known=[("PRIVATE_KEY_BLOCK", self.PATH, KEY)]), [])
+
+    def test_a_new_line_still_needs_a_marker(self):
+        got = self.scan("scan_git_diff", [KEY], known=[("PRIVATE_KEY_BLOCK", self.PATH, KEY)])
+        self.assertEqual(got, ["PRIVATE_KEY_BLOCK"])
+
+    def test_an_edited_line_another_path_or_another_pattern_is_reported(self):
+        known = [("PRIVATE_KEY_BLOCK", self.PATH, KEY)]
+        for lines, path in (([KEY + " "], self.PATH), ([" " + KEY], self.PATH), ([KEY], "src/y.py")):
+            with self.subTest(lines=lines, path=path):
+                self.assertEqual(self.scan("scan_git_history", lines, known, path), ["PRIVATE_KEY_BLOCK"])
+        line = f"{KEY} {B64}"
+        self.assertEqual(self.scan("scan_git_history", [line], [("PRIVATE_KEY_BLOCK", self.PATH, line)]),
+                         ["GENERIC_BASE64_32"])
+
+    def test_keyring_matches_are_never_skipped_and_get_no_fingerprint(self):
+        prints = {}
+        got = self.scan("scan_git_history", ["KEYRINGVALUE", KEY], [("FAKE_KEYRING", self.PATH, "KEYRINGVALUE")],
+                        fingerprints=prints)
+        self.assertEqual(got, ["FAKE_KEYRING", "PRIVATE_KEY_BLOCK"])
+        self.assertEqual(prints, {fsd.line_fingerprint("PRIVATE_KEY_BLOCK", self.PATH, KEY):
+                                  ("PRIVATE_KEY_BLOCK", self.PATH)})
+
+    def test_fingerprint_ignores_the_line_ending_and_path_separator(self):
+        self.assertEqual(fsd.line_fingerprint("P", "a/b.py", "x\r\n"), fsd.line_fingerprint("P", "a\\b.py", "x"))
+
+    def test_unusable_entries_are_refused(self):
+        good = "0" * 64 + " PRIVATE_KEY_BLOCK a.py fixture"
+        self.assertEqual(len(fsd._load_known_lines(good)), 1)
+        for bad in ("abc PRIVATE_KEY_BLOCK a.py fixture", "0" * 64 + " FAKE_KEYRING a.py fixture",
+                    "0" * 64 + " PRIVATE_KEY_BLOCK a.py", good + "\n" + good):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fsd._load_known_lines(bad)
 
 
 class TestListIgnored(unittest.TestCase):
@@ -125,6 +176,11 @@ class TestListIgnored(unittest.TestCase):
         self.assertNotIn(KEY, out)
         self.assertNotIn(B64.strip('"'), out)
         self.assertIn("1 ignored line", out)
+
+    def test_lists_the_known_lines_in_history(self):
+        with patch.object(fsd, "KNOWN_COMMITTED_LINES", {"ab" * 32: ("PRIVATE_KEY_BLOCK", "old.py", "old fixture")}):
+            _, out = self.run_main("ok\n", "--list-ignored")
+        self.assertRegex(out, r"abababababab  PRIVATE_KEY_BLOCK  old\.py  old fixture")
 
     def test_marks_stale_and_reasonless_markers(self):
         _, out = self.run_main(f"x = 1  {MARK}: was a key\n{B64}  {MARK}\n", "--list-ignored")
