@@ -16,6 +16,7 @@
 #                              variable they need inline, e.g. FOO=1 uv run pytest
 #              SYNC_PRIVATE_PATTERNS  extra comma-separated regexes that must never go upstream
 #              SYNC_ALLOWED_EMAILS    commit e-mails allowed besides GitHub noreply addresses
+#              RUNNER_DEFAULT  runner label for this job (default alpine)
 #              SYNC_ACTORS     comma-separated users allowed to use the Run workflow button (e.g. alice,bob)
 name: Sync to upstream
 
@@ -55,7 +56,7 @@ permissions:
 
 jobs:
   sync:
-    runs-on: alpine   # a home runner label (no Ubuntu); any label with git, Node.js and network works
+    runs-on: ${{ vars.RUNNER_DEFAULT || 'alpine' }}   # any label with git, Node.js and network works
     if: >-
       vars.GH_REPO != '' && (github.event_name == 'push' ||
       contains(format(',{0},', vars.SYNC_ACTORS), format(',{0},', github.actor)))

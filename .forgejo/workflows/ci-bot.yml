@@ -6,6 +6,7 @@
 #   Variables: LLM_BASE_URL  OpenAI-compatible base URL (required for reviews), e.g. https://<litellm-host>/v1
 #              LLM_MODEL     default local/fast
 #              CI_TEST_WORKFLOW  default ci-tests.yml (this repo)
+#              RUNNER_DEFAULT  runner label for this job (default alpine)
 name: ci-bot
 
 on:
@@ -23,7 +24,7 @@ permissions:
 
 jobs:
   ci-bot:
-    runs-on: alpine   # a home runner label (no Ubuntu); any label with git, Node.js and network works
+    runs-on: ${{ vars.RUNNER_DEFAULT || 'alpine' }}   # any label with git, Node.js and network works
     steps:
       - uses: actions/checkout@v4
         with:
