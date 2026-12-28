@@ -401,6 +401,47 @@ class SessionResolutionError(RuntimeError):
     """
 
 
+# KIN_REUSE decides whether a session is reused without being chosen:
+#   unset -> ask in a terminal ("Reuse? [Y/n]"); reuse without asking when there is no terminal
+#   1     -> reuse without asking
+#   0     -> never reuse: pick a session in a terminal; fail without one (set KIN_USER or pass --user)
+REUSE_ASK, REUSE_ALWAYS, REUSE_NEVER = "ask", "always", "never"
+
+# A recorded session's token state (_session_state). Expired and missing sessions need a new sign-in; they are
+# left out of the session picker and the "multiple sessions" count, and prune-sessions removes them.
+SESSION_ACTIVE = "active"          # access token still valid
+SESSION_RENEWABLE = "renewable"    # access token expired, IdP refresh token present: renews without a sign-in
+SESSION_EXPIRED = "expired"        # access token expired and nothing to renew it with
+SESSION_MISSING = "missing"        # listed, but no token is stored
+SESSION_UNKNOWN = "unknown"        # can't tell (vault locked, unreadable token, keyring error): kept
+STALE_SESSION_STATES = (SESSION_EXPIRED, SESSION_MISSING)
+
+
+def reuse_policy() -> str:
+    """KIN_REUSE as REUSE_ASK (unset), REUSE_ALWAYS ("1") or REUSE_NEVER ("0").
+
+    Any other value warns and counts as unset, so a typo can't turn reuse on silently.
+    """
+    raw = os.getenv("KIN_REUSE")
+    value = (raw or "").strip()
+    if value == "1":
+        return REUSE_ALWAYS
+    if value == "0":
+        return REUSE_NEVER
+    if value:
+        sys.stderr.write("⚠️  KIN_REUSE must be 0 or 1; ignoring it (asking before reusing a session).\n")
+    return REUSE_ASK
+
+
+def _has_terminal() -> bool:
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _confirm_reuse(label: str) -> bool:
+    """Ask "Reuse <label>? [Y/n]" (Enter = yes)."""
+    return input(f"Reuse {label}? [Y/n]: ").strip().lower() in ("", "y", "yes")
+
+
 # How long the bookkeeping write after an API call (touch_from_headers) waits for a session's lock before skipping.
 HOT_PATH_LOCK_WAIT_SEC = 2.0
 # How long storing a completed sign-in (and a vault re-encryption retry) waits for a session another process holds:
@@ -832,6 +873,34 @@ class KineticConfigManager(KineticCore):
         except Exception:
             return None
 
+    def _session_state(self, env_name: str, cfg: Dict, user_id: str) -> str:
+        """One recorded session's token state (SESSION_*), read without network calls or sign-ins.
+
+        Anything that can't be judged safely (locked vault, unreadable token, keyring error) is SESSION_UNKNOWN,
+        which callers keep: only SESSION_EXPIRED and SESSION_MISSING are ever hidden or pruned.
+        """
+        try:
+            slot = self._get_token_key(env_name, user_id, cfg.get("api_key", ""))
+            meta = self._get_token_meta(slot)
+            if meta is None:
+                # No entry at all is "missing"; an entry that didn't open (encrypted, no passphrase) is unknown.
+                return SESSION_MISSING if not idp.read_token_entry(slot) else SESSION_UNKNOWN
+        except Exception:
+            return SESSION_UNKNOWN
+        if any(meta.get(flag) for flag in idp.UNREAD_FLAGS):
+            return SESSION_UNKNOWN
+        if meta.get("_is_valid"):
+            return SESSION_ACTIVE
+        if meta.get("auth_method") == "idp" and meta.get("refresh_token"):
+            return SESSION_RENEWABLE
+        return SESSION_EXPIRED
+
+    def _usable_sessions(self, env_name: str, cfg: Dict) -> Tuple[list, int]:
+        """(sessions worth offering, number of expired/missing ones left out), in recorded order."""
+        sessions = cfg.get("sessions", []) or []
+        usable = [u for u in sessions if self._session_state(env_name, cfg, u) not in STALE_SESSION_STATES]
+        return usable, len(sessions) - len(usable)
+
     def get_session_by_bearer(self, token_to_match: str, fields: Tuple[str, ...]) -> Tuple:
         """
         Global reverse lookup. Identifies the session by scanning obscured slots.
@@ -1200,7 +1269,7 @@ class KineticConfigManager(KineticCore):
 
     def _select_session_for_env(
         self, selected_env: str, env_cfg: Dict, preferred_company: str = "", suggested_user: str = "",
-        offer_sessions: bool = True,
+        offer_sessions: bool = True, hide_expired: bool = True,
     ) -> Tuple[str, str]:
         """Interactively select an existing session or enter a new Epicor
         User ID for an already-known environment, then pick a company if
@@ -1219,8 +1288,18 @@ class KineticConfigManager(KineticCore):
         when a new User ID is entered: an empty answer takes it.
         offer_sessions=False skips the list of existing sessions and always
         asks for a User ID (idp-login --new-session).
+        hide_expired=False lists expired sessions too (idp-login: signing in
+        again is how they're renewed); otherwise they're left out and counted.
         """
-        sessions = (env_cfg.get("sessions", []) or []) if offer_sessions else []
+        if not offer_sessions:
+            sessions, hidden = [], 0
+        elif hide_expired:
+            sessions, hidden = self._usable_sessions(selected_env, env_cfg)
+        else:
+            sessions, hidden = list(env_cfg.get("sessions", []) or []), 0
+        if hidden:
+            print(f"\n({hidden} expired session(s) for {selected_env} not shown; "
+                  "'auth prune-sessions' removes them.)")
         selected_user = None
         if sessions:
             print(f"\n👤 Sessions for {selected_env}:")
@@ -1281,10 +1360,15 @@ class KineticConfigManager(KineticCore):
         return selected_co
 
     def prompt_for_env(self, passive: bool = False, prompt_reuse: bool = False) -> Tuple[str, str, str]:
+        """Pick an environment, session and company: offer the last active session first (see KIN_REUSE).
+
+        prompt_reuse=True asks before reusing even when KIN_REUSE=1 or there is no terminal.
+        """
+        policy = reuse_policy()
         # 1. GLOBAL QUICK-CONNECT: Check the last session touched by ANY tool
         last_slot = keyring.get_password("KineticSDK", "LAST_GLOBAL_SESSION")
-        
-        if last_slot and not passive:
+
+        if last_slot and not passive and policy != REUSE_NEVER:
             # Be defensive: only auto-reuse the pointer when it actually
             # belongs to a currently configured environment and user.
             meta = self._get_token_meta(last_slot)
@@ -1317,20 +1401,21 @@ class KineticConfigManager(KineticCore):
                 # instead of silently reusing an incomplete session.
                 if slot_valid and meta.get('current_company'):
                     print(f"\n✨ Last active: ID_{display_id} @ {name} (Co: {co})")
-                    # Default behavior is to reuse immediately. To restore
-                    # interactive confirmation, either pass prompt_reuse=True
-                    # or set KIN_PROMPT_REUSE=1.
-                    should_prompt_reuse = prompt_reuse or os.getenv("KIN_PROMPT_REUSE", "").strip().lower() in {
-                        "1", "true", "yes", "y", "on"
-                    }
-                    if should_prompt_reuse:
-                        if input("Reuse this session? [Y/n]: ").strip().lower() in ('', 'y', 'yes'):
-                            return name, user_id, co
-                    else:
-                        print("Auto-reusing last active session.")
+                    ask = prompt_reuse or (policy == REUSE_ASK and _has_terminal())
+                    if not ask:
+                        print("Reusing it (KIN_REUSE=1, or no terminal to ask in).")
+                        return name, user_id, co
+                    if _confirm_reuse("this session"):
                         return name, user_id, co
 
         # 3. SELECT ENVIRONMENT
+        if not sys.stdin.isatty():
+            # The menu below can't be answered: say what to pass instead of failing on an empty read.
+            raise SessionResolutionError(
+                "No environment was named and there is no terminal to choose one in"
+                + (" (KIN_REUSE=0 turns off reusing the last session)" if policy == REUSE_NEVER else "")
+                + ". Name the environment (--env) and set KIN_USER or pass --user."
+            )
         configs = self._get_server_dict()
         options = list(configs.keys())
         print("\n--- Select Kinetic Environment ---")
@@ -1933,9 +2018,11 @@ class KineticConfigManager(KineticCore):
         if not user_id:   # asked now, so the IdP sign-in name can be offered (jdoe from jdoe@corp.example)
             who = (tok.get("idp_identity") or {}).get("username", "")
             suggestion = who.split("@", 1)[0].rsplit("\\", 1)[-1].lower()
+            # Expired sessions stay on offer here: signing in again is how they're renewed.
             user_id, picked_co = self._select_session_for_env(name, cfg, preferred_company=company_id,
                                                                suggested_user=suggestion,
-                                                               offer_sessions=not new_session)
+                                                               offer_sessions=not new_session,
+                                                               hide_expired=False)
             user_id, company_id = user_id.strip().lower(), company_id or picked_co
         elif not company_id:
             company_id = (self._select_company_for_env(name, cfg) if interactive else
@@ -2284,11 +2371,17 @@ class KineticConfigManager(KineticCore):
         name, cfg = self._find_env(servers, env_name)
         if not cfg: return tuple(None for _ in fields)
 
-        # Fallback for user: Use the session if there's exactly one.
+        # Fallback for user: reuse the session if there's exactly one usable one (expired sessions don't count).
+        # KIN_REUSE decides whether that is asked first: see reuse_policy().
         if not user_id:
-            sessions = cfg.get("sessions", []) or []
-            if len(sessions) == 1:
-                user_id = sessions[0]
+            policy = reuse_policy()
+            interactive = _has_terminal()
+            sessions, hidden = self._usable_sessions(name, cfg)
+            only = sessions[0] if len(sessions) == 1 and policy != REUSE_NEVER else None
+            if only and not (policy == REUSE_ASK and interactive):
+                user_id = only   # KIN_REUSE=1, or no terminal to ask in
+            elif only and _confirm_reuse(f"session '{only}' for {name}"):
+                user_id = only
             elif explicit_env:
                 # An environment was explicitly named -- stay scoped to it
                 # instead of falling back to prompt_for_env(), which would
@@ -2305,7 +2398,14 @@ class KineticConfigManager(KineticCore):
                 else:
                     # Non-interactive: fail closed and loud. No session
                     # identifiers are included in the message.
-                    reason = "multiple sessions recorded" if sessions else "no sessions recorded"
+                    if sessions and policy == REUSE_NEVER:
+                        reason = "KIN_REUSE=0 turns off reusing a recorded session"
+                    elif len(sessions) > 1:
+                        reason = "multiple sessions recorded"
+                    elif hidden:
+                        reason = f"no usable sessions recorded ({hidden} expired; 'auth prune-sessions' removes them)"
+                    else:
+                        reason = "no sessions recorded"
                     raise SessionResolutionError(
                         f"Cannot resolve a session for '{name}': {reason}. "
                         f"Set KIN_USER (preferred) or pass --user to disambiguate."
@@ -2590,6 +2690,71 @@ class KineticConfigManager(KineticCore):
             print("✅ Cleared LAST_GLOBAL_SESSION pointer")
         except:
             pass
+
+    def prune_sessions(self, env_name: str = "", dry_run: bool = False, assume_yes: bool = False) -> int:
+        """Remove expired and missing sessions (SESSION_EXPIRED / SESSION_MISSING); returns how many were removed.
+
+        Active, renewable (IdP refresh token present) and unknown (e.g. vault locked) sessions are kept. Each
+        session is checked again just before it is removed, so one renewed meanwhile by another process stays.
+        Asks y/N first unless assume_yes; with no terminal to ask in, assume_yes is required.
+        """
+        servers = self._get_server_dict()
+        if env_name:
+            name, cfg = self._find_env(servers, env_name)
+            if not cfg:
+                raise SessionResolutionError(f"No stored environment named '{env_name}'.")
+            env_names = [name]
+        else:
+            env_names = list(servers)
+
+        stale = []
+        for env in env_names:
+            for user in servers[env].get("sessions", []) or []:
+                state = self._session_state(env, servers[env], user)
+                if state in STALE_SESSION_STATES:
+                    stale.append((env, user, state))
+        if not stale:
+            print("✅ No expired sessions" + (f" for {env_names[0]}." if env_name else "."))
+            return 0
+
+        print(f"\n🧹 {len(stale)} expired session(s) (they need a new sign-in anyway):")
+        for env, user, state in stale:
+            print(f"   {env}/{user}: {state}")
+        if dry_run:
+            print("Dry run: nothing removed.")
+            return 0
+        if not assume_yes:
+            if not sys.stdin.isatty():
+                raise SessionResolutionError("No terminal to confirm in: pass --yes to remove them.")
+            if input("Remove them? (y/N): ").strip().lower() != "y":
+                print("Cancelled.")
+                return 0
+
+        pointer = keyring.get_password("KineticSDK", "LAST_GLOBAL_SESSION")
+        removed = 0
+        for env, user, _ in stale:
+            cfg = servers[env]
+            if self._session_state(env, cfg, user) not in STALE_SESSION_STATES:
+                print(f"   {env}/{user} is usable again (renewed meanwhile): kept.")
+                continue
+            slot = self._get_token_key(env, user, cfg.get("api_key", ""))
+            try:
+                idp.delete_session(slot, self._vault_pass_if_known())   # nothing to delete for a missing one
+            except idp.IdPError as exc:   # busy: keep it listed, so it can be pruned (or used) later
+                print(f"⚠️ {env}/{user} not removed: {exc} Run prune-sessions again.")
+                continue
+            cfg["sessions"] = [s for s in (cfg.get("sessions", []) or []) if s.lower() != user.lower()]
+            removed += 1
+            if pointer == slot:
+                try:
+                    keyring.delete_password("KineticSDK", "LAST_GLOBAL_SESSION")
+                except Exception:
+                    pass
+                pointer = None
+
+        self._save_server_dict(servers)
+        print(f"✅ Removed {removed} expired session(s).")
+        return removed
 
     def reset_pointer(self):
         """Deletes just the global LAST_GLOBAL_SESSION pointer."""
@@ -2996,6 +3161,22 @@ def main():
             "pointer. URLs, API keys and companies are kept; you will need to log in again."
         ),
     )
+    prune_p = subparsers.add_parser(
+        "prune-sessions",
+        help="Remove expired sessions (all environments, or ENV); keeps any that can still be used or renewed.",
+        description=(
+            "Lists recorded sessions that need a new sign-in anyway (access token expired with no IdP refresh "
+            "token, or no token stored) and, after a y/N confirmation, deletes their cached tokens and removes "
+            "them from the session list. Active sessions, IdP sessions that renew with their refresh token, "
+            "and sessions that can't be read (e.g. vault locked) are kept. Clears the last-session pointer if "
+            "it named a removed session. Unlike clean-sessions, nothing usable is removed."
+        ),
+    )
+    prune_p.add_argument("env", metavar="ENV", nargs="?", default="",
+                         help="Only this environment (default: all environments).")
+    prune_p.add_argument("--dry-run", action="store_true", help="List what would be removed; change nothing.")
+    prune_p.add_argument("--yes", action="store_true",
+                         help="Don't ask for confirmation (required without a terminal).")
     set_key_p = subparsers.add_parser(
         "set-api-key",
         help="Replace the API key for an existing environment and drop its cached tokens.",
@@ -3154,8 +3335,14 @@ def main():
             "Resolve a session and print SET/export lines that activate it for other tools.",
             "Resolves a session for ENV (logging in and prompting for the password if no valid token is\n"
             "cached) and prints shell lines setting KIN_COMPANY, KINETIC_SESSION_ENV, KINETIC_SESSION_USER\n"
-            "and KINETIC_SESSION_CO. Also records it as the last-active session. Without ENV, reuses the\n"
-            "last session or prompts.",
+            "and KINETIC_SESSION_CO. Also records it as the last-active session. Without ENV, offers the\n"
+            "last active session first; with ENV and one usable session, offers that one.\n"
+            "\n"
+            "KIN_REUSE decides whether an offered session is reused:\n"
+            "  unset  ask \"Reuse? [Y/n]\" in a terminal; reuse without asking when there is no terminal\n"
+            "  1      reuse without asking\n"
+            "  0      never reuse: pick a session in a terminal; fail without one (set KIN_USER)\n"
+            "Expired sessions are never offered; 'prune-sessions' removes them.",
         ),
         "delete": (
             "DESTRUCTIVE: remove a saved environment from the keyring.",
@@ -3327,6 +3514,8 @@ def main():
         elif args.command == "panic": mgr.panic()
         elif args.command == "validate": mgr.validate()
         elif args.command == "clean-sessions": mgr.clean_sessions()
+        elif args.command == "prune-sessions":
+            mgr.prune_sessions(args.env, dry_run=args.dry_run, assume_yes=args.yes)
         elif args.command == "set-api-key": mgr.set_api_key(args.env, args.value)
         elif args.command == "renew":
             mgr.renew(

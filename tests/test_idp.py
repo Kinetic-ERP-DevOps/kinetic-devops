@@ -747,7 +747,9 @@ class TestSelectSessionForEnv(unittest.TestCase):
     def pick(self, answers, cfg=None, **kw):
         mgr = KineticConfigManager.__new__(KineticConfigManager)
         cfg = cfg or {"sessions": [], "companies": "ACME,BETA"}
+        # Every recorded session counts as usable (the picker hides expired ones; never read the real keyring).
         with patch("builtins.input", side_effect=list(answers)), patch("builtins.print"), \
+             patch.object(mgr, "_session_state", return_value=auth.SESSION_ACTIVE), \
              patch.object(mgr, "set_current_company") as setco:
             got = mgr._select_session_for_env("pilot", cfg, **kw)
         return got, setco
