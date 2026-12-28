@@ -22,6 +22,11 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
 - `KIN_REUSE` decides whether an offered session is reused: unset asks in a terminal, `1` reuses without
   asking, `0` never reuses (pick a session in a terminal; fail without one). Any other value warns and counts
   as unset. It replaces the undocumented `KIN_PROMPT_REUSE`.
+- `find_sensitive_data --list-ignored` lists every line with an ignore marker, what the marker hides and its
+  reason, never the line itself, and points out stale markers. With `--fail-on-findings` it exits 1 if a marker
+  can't be read or gives no reason. A normal scan now says how many lines are marked.
+- Ignore markers can name what they hide, with a count: `[PRIVATE_KEY_BLOCK 2,GENERIC_BASE64_32]` after the marker
+  (1 if left out). More matches than listed are reported; fewer print a notice; a list that can't be read fails.
 - `find_sensitive_data` lets through exact, case-sensitive spellings listed under `"sensitive_scan_allow"` in
   the local site file (`$KINETIC_TRACE_REDACTIONS`, else `~/.kinetic-devops/trace_redactions.json`).
   Patterns still match regardless of case, so a sensitive match that is also an ordinary word can be allowed
@@ -108,6 +113,10 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
   is how an expired one is renewed.
 - With no environment named and no terminal, choosing an environment fails with what to pass (`--env`,
   `KIN_USER`) instead of an "EOF when reading a line" error.
+- The scanner's plain ignore marker hides only the two guess patterns (`GENERIC_BASE64_32`, `GENERIC_HEX_32`).
+  Before, it hid everything on the line, real secrets included. Explicit patterns must now be named in the marker,
+  and keyring or `--custom-pattern` matches can't be hidden by one. A marker must be in a comment (`#`, `//`,
+  `--`, `/*` or `;`).
 - `analysis diff` reviews a diff larger than the budget **in chunks** instead of truncating it (before:
   everything after 4500 characters was dropped). Chunks split at file, then hunk boundaries and keep
   their file header; each gets a GO/NO-GO and the item's verdict combines them (any NO-GO -> NO-GO,
