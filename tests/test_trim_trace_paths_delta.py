@@ -252,6 +252,165 @@ class TestTrimTracePathsDelta(unittest.TestCase):
             self.assertEqual(out["rows"][0], {"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}", "keep": 1})
             self.assertEqual(out["rows"][1], {"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}", "keep": 2})
 
+    def test_sensitive_values_mode_redacts_kinetic_trace_identities(self):
+        # Regression: a raw Kinetic browser trace kept its bearer JWT, session id, the username inside the
+        # stringified contextheader, CreatedBy, lowercase empID params and EmpID in (URL-encoded) where
+        # clauses, because those were only caught when the value was listed in the local terms file.
+        # Fake token built at runtime so the repo's secret scanner does not flag the source line.
+        jwt = ".".join(["eyJ" + "hbGciOiJIUzI1NiJ9", "eyJ" + "1c2VybmFtZSI6ImZha2UifQ", "c2lnbmF0dXJlX2Zha2U"])
+        context = json.dumps({"Context": {"Client": [{"CurrentUserId": "zzuser", "CurrentCompany": "ZZCO"}]}})
+        trace = {
+            "children": [{
+                "name": "svc",
+                "children": [{
+                    "BOCall": {
+                        "request": {
+                            "url": "https://h.example/api/v2/odata/X/Erp.BO.EmpBasicSvc/GetRows"
+                                   "?whereClauseEmpBasic=EmpStatus+%3D+%27A%27+AND+EmpID+%3D+%27987654%27",
+                            "queryParams": {"whereClauseLaborHed": "EmployeeNum = '987654' AND ActiveTrans = 1"},
+                            "headers": {
+                                "Authorization": f"Bearer {jwt}",
+                                "SessionInfo": '{"sessionId":"11111111-2222-3333-4444-555555555555"}',
+                                "contextheader": context,
+                            },
+                            "body": {"empID": "987654", "ds": {"LaborDtl": [{"CreatedBy": "zzuser", "keep": 1}]}},
+                        },
+                        "response": {"body": {
+                            "note": f"token echoed {jwt}",
+                            # Username as plain data (GenXData Key1, $filter text): learned from the trace.
+                            "value": [{"Key1": "zzuser", "filter": "Key1 eq 'zzuser'", "Key2": "zzuserx"}],
+                        }},
+                    },
+                }],
+            }],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, trace)
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            text = (temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8")
+            for leaked in ("eyJ", "987654", "11111111-2222", "'zzuser'", '"zzuser"'):
+                self.assertNotIn(leaked, text)
+            out = json.loads(text)
+            call = out["children"][0]["children"][0]["BOCall"]
+            row = call["response"]["body"]["value"][0]
+            self.assertEqual(row["Key1"], "{USERNAME}")
+            self.assertEqual(row["filter"], "Key1 eq '{USERNAME}'")
+            self.assertEqual(row["Key2"], "zzuserx")  # whole-word only: a longer value is left alone
+            self.assertEqual(call["request"]["body"]["ds"]["LaborDtl"][0]["keep"], 1)
+            self.assertIn("{EMPLOYEE_ID}", call["request"]["url"])
+            self.assertIn("{USERNAME}", call["request"]["headers"]["contextheader"])
+
+    def test_tenant_id_and_target_are_redacted_by_default(self):
+        tenant = "a1b2c3d4-0000-1111-2222-333344445555"
+        trace = {
+            "TenantID": tenant,
+            "session": {"tenantId": tenant, "idp": f"https://idp.example/tid/{tenant}/connect/token"},
+            "featureFlags": [
+                {"name": "NewShell", "target": "zz-team-west", "enabled": True},
+                {"name": "Grid", "target": ["zzuser", "zzother"]},
+                {"name": "Dash", "Target": {"UserID": "zzuser", "kind": "user"}},
+            ],
+            "note": "tenant mentioned again: " + tenant.upper(),
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, trace)
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            text = (temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8")
+            self.assertNotIn("a1b2c3d4", text.lower())
+            self.assertNotIn("zz-team-west", text)
+            out = json.loads(text)
+            self.assertEqual(out["TenantID"], "{TENANT_ID}")
+            self.assertEqual(out["session"]["tenantId"], "{TENANT_ID}")
+            self.assertEqual(out["session"]["idp"], "https://idp.example/tid/{TENANT_ID}/connect/token")
+            self.assertEqual(out["note"], "tenant mentioned again: {TENANT_ID}")
+            flags = out["featureFlags"]
+            self.assertEqual(flags[0], {"name": "NewShell", "target": "{TARGET}", "enabled": True})
+            self.assertEqual(flags[1]["target"], ["{TARGET}", "{TARGET}"])
+            # An object under "target" keeps its shape; its own keys follow the usual rules.
+            self.assertEqual(flags[2]["Target"], {"UserID": "{UserID}", "kind": "user"})
+
+    def test_company_list_redacts_each_company(self):
+        trace = {
+            "Session": {"CompanyList": "ZZA~ZZB~ZZC", "companylist": "ZZA"},
+            "rows": [{"CompanyList": ""}, {"CompanyList": "ZZA,ZZB"}],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, trace)
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            # One placeholder per company, separators kept, so the count stays visible.
+            self.assertEqual(out["Session"]["CompanyList"], "{COMPANY_ID}~{COMPANY_ID}~{COMPANY_ID}")
+            self.assertEqual(out["Session"]["companylist"], "{COMPANY_ID}")
+            self.assertEqual(out["rows"][0]["CompanyList"], "")
+            self.assertEqual(out["rows"][1]["CompanyList"], "{COMPANY_ID},{COMPANY_ID}")
+
+    def test_sensitive_values_mode_keeps_keys_verbatim(self):
+        # Keys that the value normalizer would rewrite (e.g. an email) must not be renamed in
+        # sensitive-values mode: a renamed key is a structure change, and two keys can collapse into one.
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(
+                temp_dir,
+                {
+                    "paths": {
+                        "/{Company}/Rows": {"get": "a"},
+                        "/{COMPANY}/Rows": {"get": "b"},
+                        "someone@example.com": "owner",
+                    },
+                    "note": "contact someone@example.com",
+                },
+            )
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            self.assertIn("keys-not-normalized=1", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(out["paths"]), {"/{Company}/Rows", "/{COMPANY}/Rows", "someone@example.com"})
+            self.assertEqual(out["note"], "contact {EMAIL}")
+
+    def test_redaction_key_with_container_value_recurses_instead_of_replacing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(
+                temp_dir,
+                {
+                    "User": {"UserID": "fakeuser", "Name": "Fake Person", "Active": True},
+                    "PlantList": ["00", "01"],
+                    "Company": [{"Company": "ZZTEST", "Plant": "00"}],
+                    "Name": "Fake Person",
+                },
+            )
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta", redact_mode="sensitive-values")
+
+            self.assertTrue(ok, msg)
+            self.assertIn("structure=identical", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            self.assertEqual(out["User"], {"UserID": "{UserID}", "Name": "{Name}", "Active": True})
+            self.assertEqual(out["PlantList"], ["{PLANT_LIST}", "{PLANT_LIST}"])
+            self.assertEqual(out["Company"], [{"Company": "{COMPANY_ID}", "Plant": "{PLANT_ID}"}])
+            self.assertEqual(out["Name"], "{Name}")
+
+    def test_aggressive_mode_still_normalizes_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_dir = Path(tmp)
+            src = self._write_input(temp_dir, {"someone@example.com": "owner"})
+            ok, msg, _ = self._run_process(src, temp_dir / "reduced", temp_dir / "delta")
+
+            self.assertTrue(ok, msg)
+            self.assertNotIn("keys-not-normalized", msg)
+            out = json.loads((temp_dir / "reduced" / "trace_reduced.json").read_text(encoding="utf-8"))
+            self.assertEqual(out, {"{EMAIL}": "owner"})
+
     @staticmethod
     def _call(method, idx):
         return {"name": f"{method}-{idx}", "timestamp": "t", "children": [],
@@ -397,29 +556,39 @@ class TestModeMatrix(unittest.TestCase):
             args = trim_trace_paths.parse_args()
         return args, err.getvalue()
 
-    def test_deprecated_redact_mode_maps_to_mode_and_warns(self):
-        """0.2.0.0a8 scripts keep working: --redact-mode picks the mode with the same redaction profile."""
-        for value, mode, profile in (("aggressive", "trim", "aggressive"), ("context-only", "trim-context", "context-only")):
-            args, err = self._parse("--redact-mode", value)
-            self.assertEqual(args.mode, mode)
-            self.assertIn("deprecated", err)
-            self.assertIn(f"--mode {mode}", err)
-            self.assertFalse(hasattr(args, "redact_mode"))
-            _, redact_mode = trim_trace_paths.apply_mode_defaults(args)
-            self.assertEqual(redact_mode, profile)
+    def _refused(self, *argv):
+        err = io.StringIO()
+        with patch("sys.argv", ["trim_trace_paths.py", "trace.json", *argv]), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as stop:
+                trim_trace_paths.parse_args()
+        self.assertEqual(stop.exception.code, 2)
+        return err.getvalue()
 
-    def test_deprecated_redact_mode_with_matching_mode_is_fine(self):
-        args, _ = self._parse("--mode", "trim-context", "--redact-mode", "context-only")
-        self.assertEqual(args.mode, "trim-context")
+    def test_removed_redact_mode_names_the_replacement(self):
+        for value, mode in (("aggressive", "trim"), ("context-only", "trim-context")):
+            self.assertIn(f"use --mode {mode}", self._refused("--redact-mode", value))
+            self.assertIn(f"use --mode {mode}", self._refused(f"--redact-mode={value}"))
+        self.assertIn("use --mode", self._refused("--redact-mode", "other"))
 
-    def test_deprecated_redact_mode_conflicting_with_mode_is_an_error(self):
-        with self.assertRaises(SystemExit):
-            self._parse("--mode", "redact-only", "--redact-mode", "aggressive")
+    def test_switches_take_no_value(self):
+        """They demanded one, so a file name after the switch was taken as its value and never processed."""
+        for flag, dest in (("--in-place", "in_place"), ("--pretty", "pretty"), ("--no-backup", "no_backup")):
+            with self.subTest(flag=flag):
+                args, _ = self._parse(flag)
+                self.assertIs(getattr(args, dest), True)
+                self.assertIn(flag, args._explicit_flags)
+                self.assertIs(getattr(self._parse()[0], dest), False)
+                with patch("sys.argv", ["trim_trace_paths.py", flag, "a.json", "b.json"]):
+                    self.assertEqual(trim_trace_paths.parse_args().inputs, ["a.json", "b.json"])
 
-    def test_no_warning_without_redact_mode(self):
-        args, err = self._parse("--mode", "trim-context")
-        self.assertEqual((args.mode, err), ("trim-context", ""))
-        self.assertIn("--mode", args._explicit_flags)
+    def test_abbreviated_flags_count_as_given(self):
+        args, _ = self._parse("--mode", "redact-only", "--out", "custom")
+        args, _ = trim_trace_paths.apply_mode_defaults(args)
+        self.assertEqual(args.out_dir, "custom")
+
+    def test_redact_inplace_refuses_an_output_folder(self):
+        for flag in ("--out-dir", "--out"):
+            self.assertIn("redact-only", self._refused("--mode", "redact-inplace", flag, "X"))
 
     def test_redact_inplace_bundle_applies_defaults(self):
         import argparse

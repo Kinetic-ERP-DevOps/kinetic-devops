@@ -9,6 +9,10 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
 
 ## [Unreleased]
 
+### Breaking
+- `trim_trace_paths --redact-mode` is removed: use `--mode` (`aggressive` = `--mode trim`, `context-only` =
+  `--mode trim-context`). Giving it is an error that names the mode to use.
+
 ### Added
 - The Forgejo workflows take their runner labels from Actions variables (`RUNNER_DEFAULT`, `RUNNER_TESTS`,
   `RUNNER_WHEEL`, `RUNNER_DOTNET`), so each repo can choose its own runners without editing the workflows.
@@ -36,11 +40,14 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
   in its harmless spellings (for example lower and Title case) while every other spelling is still flagged. The
   list never lives in the code. A missing file or key allows nothing, and a file that can't be parsed stops
   the scan. Only the number of allowed spellings is printed.
-- `trim_trace_paths --mode` matrix replaces `--redact-mode`, which stays as a deprecated alias (see Deprecated).
+- `trim_trace_paths --mode` matrix replaces `--redact-mode` (see Breaking).
   Each mode is a bundle of flag defaults that explicit command-line flags always override:
   `trim` (aggressive redaction profile, the default), `trim-context` (context-only drops),
   `redact-inplace` (sensitive-values redaction with `--in-place`, `--no-backup`, `--pretty`), and
   `redact-only` (sensitive-values redaction writing to `--out-dir redacted/`).
+  Sensitive-values redaction replaces credentials (bearer and basic tokens, JWTs, API keys, session ids) as well
+  as host, company, user, employee and tenant values, and replaces names it learns from a trace wherever else they
+  appear in it. `redact-inplace` can't be combined with `--out-dir`.
   Sensitive-values redaction keeps every element of structure: all default and explicit drop/prune
   rules are suppressed, empty values are kept, and key reordering is off. After redaction the tool
   verifies the output structure is identical to the input (via the `artifact_validation` structure
@@ -151,11 +158,6 @@ and versions follow the rule in the README (*Versioning*): [PEP 440](https://pep
   main goes up as is, with the same commits as on Forgejo and nothing rewritten. When a rebase is needed,
   the log names the base and the main it rebases onto; the PR text says "already on main" or "rebased
   onto main".
-
-### Deprecated
-- `trim_trace_paths --redact-mode`: use `--mode` (`aggressive` = `--mode trim`, `context-only` =
-  `--mode trim-context`). It still works, with the same behaviour as in 0.2.0.0a8, and prints a warning; it
-  will be removed in a later breaking release. Giving it together with a different `--mode` is an error.
 
 ### Fixed
 - The Forgejo sync's vulnerability check was skipped, with only a note, on runners whose `~/.cache` is writable by

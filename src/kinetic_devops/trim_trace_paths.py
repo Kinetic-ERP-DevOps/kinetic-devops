@@ -87,6 +87,17 @@ URL_EMP_QUERY_RE = re.compile(r"([?&](?:employee|employeeid|employeenum|empid)=)
 URL_USER_SEGMENT_RE = re.compile(r"(/(?:user|users|userid|username)/)([^/?#]+)", re.IGNORECASE)
 URL_EMP_SEGMENT_RE = re.compile(r"(/(?:employee|employees|employeeid|empid)/)([^/?#]+)", re.IGNORECASE)
 VERY_LONG_TOKEN_RE = re.compile(r"[A-Za-z._\-0-9]{1000,}")
+# Credentials and identities that must be caught without a configured terms list.
+JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
+AUTH_SCHEME_RE = re.compile(r"\b(Bearer|Basic)\s+(?!\{TOKEN\})[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+SESSION_ID_RE = re.compile(r'((?:\\?")session_?id(?:\\?")\s*:\s*(?:\\?"))[^"\\]+', re.IGNORECASE)
+# Identity values in SQL-style where clauses, plain or URL-encoded: EmpID = '123' / EmpID+%3D+%27123%27.
+_WHERE_EQ = r"(?:\s|\+|%20)*(?:=|%3D)(?:\s|\+|%20)*(?:'|%27)"
+WHERE_EMPLOYEE_RE = re.compile(r"\b((?:EmpID|EmployeeNum|EmployeeID)" + _WHERE_EQ + r")[^'%&]+", re.IGNORECASE)
+WHERE_USER_RE = re.compile(
+    r"\b((?:UserID|DcdUserID|CreatedBy|ChangedBy|EntryPerson)" + _WHERE_EQ + r")[^'%&]+", re.IGNORECASE
+)
+_CONTEXT_IDENTITY_HINTS = ("Company", "Plant", "User", "Employee", "EmpID")
 CANONICAL_PLACEHOLDER_RE = re.compile(
     r"\{(INSTANCE|HOST|COMPANY_ID|PLANT_ID|NAME|EMPLOYEE_ID|USERNAME|TOKEN)\}",
     re.IGNORECASE,
@@ -183,6 +194,91 @@ DEFAULT_VALUE_REDACTION_BY_KEY: dict[str, str] = {
     "WorkstationID": "{WORKSTATION_ID}",
 }
 
+# Matched case-insensitively, after the exact-case map above. Covers request headers and the
+# lower/camel-case parameter names Kinetic sends (empID, ipEmpID, employeeID).
+VALUE_REDACTION_BY_KEY_CI: dict[str, str] = {
+    "authorization": "{AUTHORIZATION}",
+    "x-api-key": "{API_KEY}",
+    "sessionid": "{SESSION_ID}",
+    "empid": "{EMPLOYEE_ID}",
+    "ipempid": "{EMPLOYEE_ID}",
+    "employeeid": "{EMPLOYEE_ID}",
+    "employeenum": "{EMPLOYEE_ID}",
+    "currentuserid": "{USERNAME}",
+    "createdby": "{USERNAME}",
+    "changedby": "{USERNAME}",
+    "entryperson": "{USERNAME}",
+    "dcduserid": "{USERNAME}",
+    "lastupdatedby": "{USERNAME}",
+    "workstationid": "{WORKSTATION_ID}",
+    "tenantid": "{TENANT_ID}",
+    # Feature-flag/rollout targets name users, teams or companies.
+    "target": "{TARGET}",
+}
+
+# Matched case-insensitively. String values are delimited lists ("A~B~C"): each item gets the placeholder
+# and the separators stay, so the item count is still visible ("{COMPANY_ID}~{COMPANY_ID}~{COMPANY_ID}").
+DELIMITED_VALUE_REDACTION_BY_KEY_CI: dict[str, str] = {
+    "companylist": "{COMPANY_ID}",
+}
+_DELIMITED_ITEM_RE = re.compile(r"[^~,]+")
+
+# Identity values seen anywhere in a trace are also replaced everywhere else they occur (GenXData Key1,
+# OData $filter text, feature-flag targets, IdP URLs...). Collected per file from these keys before redaction.
+_USERNAME_SOURCE_KEYS = {
+    "currentuserid", "userid", "username", "user", "createdby", "changedby", "dcduserid",
+    "entryperson", "lastupdatedby",
+}
+_EMPLOYEE_SOURCE_KEYS = {"employeenum", "employeeid", "empid", "ipempid"}
+_TENANT_SOURCE_KEYS = {"tenantid"}
+_CONTEXT_USER_RE = re.compile(r'"CurrentUserId"\s*:\s*"([^"{}]+)"')
+_PLACEHOLDER_ONLY_RE = re.compile(r"^\{[A-Za-z_]+\}$")
+# Set by process_file for the file being processed; applied by normalize_trace_string.
+_TRACE_IDENTITY_SUBS: list[tuple[re.Pattern, str]] = []
+
+
+def collect_trace_identities(node: Any) -> list[tuple[re.Pattern, str]]:
+    """Return (pattern, placeholder) pairs for usernames/employee ids/tenant ids found in this trace."""
+    users: set[str] = set()
+    employees: set[str] = set()
+    tenants: set[str] = set()
+
+    def add(bucket: set[str], value: Any) -> None:
+        text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+        if len(text) >= 3 and not _PLACEHOLDER_ONLY_RE.match(text):
+            bucket.add(text)
+
+    def walk(o: Any) -> None:
+        if isinstance(o, dict):
+            for k, v in o.items():
+                lk = str(k).lower()
+                if lk in _USERNAME_SOURCE_KEYS and not isinstance(v, (dict, list)):
+                    add(users, v)
+                elif lk in _EMPLOYEE_SOURCE_KEYS and not isinstance(v, (dict, list)):
+                    add(employees, v)
+                elif lk in _TENANT_SOURCE_KEYS and not isinstance(v, (dict, list)):
+                    add(tenants, v)
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+        elif isinstance(o, str) and "CurrentUserId" in o:
+            for m in _CONTEXT_USER_RE.finditer(o):
+                add(users, m.group(1))
+
+    walk(node)
+    subs: list[tuple[re.Pattern, str]] = []
+    if users:
+        alt = "|".join(re.escape(u) for u in sorted(users, key=len, reverse=True))
+        subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])", re.IGNORECASE), "{USERNAME}"))
+    if employees:
+        alt = "|".join(re.escape(e) for e in sorted(employees, key=len, reverse=True))
+        subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])"), "{EMPLOYEE_ID}"))
+    if tenants:   # GUIDs or numbers: case-insensitive, whole token
+        alt = "|".join(re.escape(t) for t in sorted(tenants, key=len, reverse=True))
+        subs.append((re.compile(r"(?<![A-Za-z0-9_])(?:" + alt + r")(?![A-Za-z0-9_])", re.IGNORECASE), "{TENANT_ID}"))
+    return subs
+
 # Built-in path presets tuned for Kinetic/Epicor trace payloads.
 PRESETS: dict[str, list[str]] = {
     "kinetic-heavy": [
@@ -231,10 +327,8 @@ MODE_MATRIX: dict[str, dict[str, Any]] = {
     },
 }
 
-# --redact-mode, the 0.2.0.0a8 flag the --mode matrix replaced: kept as a deprecated alias (prints a warning) so
-# existing scripts keep working until a breaking release removes it. Each value maps to the mode with the same
-# redaction profile and nothing else, so the behaviour is unchanged.
-REDACT_MODE_ALIASES = {"aggressive": "trim", "context-only": "trim-context"}
+# --redact-mode, the 0.2.0.0a8 flag the --mode matrix replaced, is gone: giving it is an error naming the new mode.
+REMOVED_REDACT_MODES = {"aggressive": "trim", "context-only": "trim-context"}
 
 # Flags a mode may override, with the legacy CLI default used when neither the
 # user nor the mode specifies the flag.
@@ -249,10 +343,13 @@ _MODE_FLAG_FALLBACKS: dict[str, Any] = {
 class _ExplicitStoreTrue(argparse.Action):
     """store_true that also records the flag on ns._explicit_flags."""
 
+    def __init__(self, option_strings, dest, default=False, **kwargs):
+        super().__init__(option_strings, dest, nargs=0, default=default, **kwargs)
+
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values, option_string=None):
         explicit = set(getattr(namespace, "_explicit_flags", set()))
         if option_string is not None:
-            explicit.add(option_string)
+            explicit.add(self.option_strings[0])   # the full name, also when abbreviated
         setattr(namespace, "_explicit_flags", explicit)
         setattr(namespace, self.dest, True)
 
@@ -263,9 +360,14 @@ class _ExplicitStore(argparse.Action):
     def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values, option_string=None):
         explicit = set(getattr(namespace, "_explicit_flags", set()))
         if option_string is not None:
-            explicit.add(option_string)
+            explicit.add(self.option_strings[0])   # the full name, also when abbreviated
         setattr(namespace, "_explicit_flags", explicit)
         setattr(namespace, self.dest, values)
+
+
+class _RemovedRedactMode(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace, values, option_string=None):
+        parser.error(f"--redact-mode was removed; use --mode {REMOVED_REDACT_MODES.get(values, '(see --help)')}")
 
 
 @dataclass
@@ -273,6 +375,7 @@ class Stats:
     removed: int = 0
     visited: int = 0
     normalized: int = 0
+    keys_not_normalized: int = 0
     sampled_lists: int = 0
     sampled_items: int = 0
     sampled_paths: list[tuple[str, int, int]] | None = None
@@ -438,15 +541,15 @@ def parse_args() -> argparse.Namespace:
         help=(
             "Composable mode bundle (explicit flags override mode defaults): "
             "trim (aggressive redaction profile, default), trim-context (context-only drops), "
-            "redact-inplace (sensitive-values redaction; in place, no backup, pretty), "
+            "redact-inplace (sensitive-values redaction; in place, no backup, pretty; not with --out-dir), "
             "redact-only (sensitive-values redaction; writes to --out-dir redacted/)."
         ),
     )
     parser.add_argument(
         "--redact-mode",
-        choices=sorted(REDACT_MODE_ALIASES),
-        default=None,
-        help="Deprecated, use --mode: aggressive = --mode trim, context-only = --mode trim-context.",
+        action=_RemovedRedactMode,
+        default=argparse.SUPPRESS,
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--call-context-policy",
@@ -516,15 +619,9 @@ def parse_args() -> argparse.Namespace:
         help="Redact delta old/new values by default; use --no-delta-redact-values to expose truncated values.",
     )
     args = parser.parse_args()
-    if args.redact_mode is not None:
-        mode = REDACT_MODE_ALIASES[args.redact_mode]
-        if "--mode" in getattr(args, "_explicit_flags", set()) and args.mode != mode:
-            parser.error(f"--redact-mode {args.redact_mode} means --mode {mode}, but --mode {args.mode} was given; "
-                         "use --mode only")
-        print(f"warning: --redact-mode is deprecated and will be removed in a later breaking release; "
-              f"use --mode {mode}", file=sys.stderr)
-        args.mode = mode
-    del args.redact_mode
+    if MODE_MATRIX[args.mode].get("in_place") and "--out-dir" in getattr(args, "_explicit_flags", set()):
+        parser.error(f"--mode {args.mode} overwrites the source files, so --out-dir can't be used with it; "
+                     "use --mode redact-only to write redacted copies")
     return args
 
 
@@ -623,6 +720,16 @@ def record_removal(stats: Stats, path: str, rule: str) -> None:
 
 def normalize_trace_string(value: str) -> str:
     normalized = value
+    normalized = JWT_RE.sub("{TOKEN}", normalized)
+    normalized = AUTH_SCHEME_RE.sub(r"\1 {TOKEN}", normalized)
+    normalized = SESSION_ID_RE.sub(r"\1{SESSION_ID}", normalized)
+    normalized = WHERE_EMPLOYEE_RE.sub(r"\1{EMPLOYEE_ID}", normalized)
+    normalized = WHERE_USER_RE.sub(r"\1{USERNAME}", normalized)
+    for pattern, placeholder in _TRACE_IDENTITY_SUBS:
+        normalized = pattern.sub(placeholder, normalized)
+    # Stringified JSON (e.g. the contextheader) carries CurrentUserId/Company/Plant as text.
+    if '"' in normalized and any(h in normalized for h in _CONTEXT_IDENTITY_HINTS):
+        normalized = normalize_context_identity_fields_in_text(normalized)
     normalized = BACKREF_WRAPPED_PLACEHOLDER_RE.sub(r"{\1}", normalized)
     normalized = EMAIL_RE.sub("{EMAIL}", normalized)
     normalized = ESCAPED_PLACEHOLDER_RE.sub(r"{\1}", normalized)
@@ -651,7 +758,13 @@ def normalize_trace_string(value: str) -> str:
     return normalized
 
 
-def normalize_placeholder_repeats(node: Any, path: str, stats: Stats) -> Any:
+def normalize_placeholder_repeats(node: Any, path: str, stats: Stats, normalize_keys: bool = True) -> Any:
+    """Normalize sensitive text in string values and, unless normalize_keys is False, in dict keys.
+
+    With normalize_keys=False (sensitive-values mode) keys are kept verbatim, since renaming a key
+    changes structure and can collapse two keys into one; keys that would have changed are only
+    counted in stats.keys_not_normalized.
+    """
     if isinstance(node, str):
         normalized = normalize_trace_string(node)
         if normalized != node:
@@ -663,13 +776,20 @@ def normalize_placeholder_repeats(node: Any, path: str, stats: Stats) -> Any:
         for key, value in node.items():
             normalized_key = normalize_trace_string(key) if isinstance(key, str) else key
             if normalized_key != key:
-                stats.normalized += 1
+                if normalize_keys:
+                    stats.normalized += 1
+                else:
+                    stats.keys_not_normalized += 1
+                    normalized_key = key
             child_path = f"{path}.{normalized_key}" if path else str(normalized_key)
-            out[normalized_key] = normalize_placeholder_repeats(value, child_path, stats)
+            out[normalized_key] = normalize_placeholder_repeats(value, child_path, stats, normalize_keys)
         return out
 
     if isinstance(node, list):
-        return [normalize_placeholder_repeats(value, f"{path}[{idx}]", stats) for idx, value in enumerate(node)]
+        return [
+            normalize_placeholder_repeats(value, f"{path}[{idx}]", stats, normalize_keys)
+            for idx, value in enumerate(node)
+        ]
 
     return node
 
@@ -957,17 +1077,44 @@ def normalize_context_identity_fields_in_text(text: str) -> str:
     return out
 
 
+def _redact_scalar(value: Any, replacement: str, stats: Stats) -> str:
+    if value != replacement:
+        stats.normalized += 1
+    return replacement
+
+
 def redact_values_by_key(node: Any, stats: Stats) -> Any:
+    """Replace values of known sensitive keys with placeholders, without changing structure.
+
+    A scalar under a matching key is replaced. An object under a matching key is not flattened:
+    its own keys are redacted by the same rules. A list under a matching key (e.g. PlantList)
+    has each scalar element replaced and each container element recursed.
+    """
     if isinstance(node, dict):
         out: dict[str, Any] = {}
         for key, value in node.items():
             replacement = DEFAULT_VALUE_REDACTION_BY_KEY.get(key)
-            if replacement is not None:
-                if value != replacement:
+            if replacement is None and isinstance(key, str):
+                replacement = VALUE_REDACTION_BY_KEY_CI.get(key.lower())
+            delimited = DELIMITED_VALUE_REDACTION_BY_KEY_CI.get(key.lower()) if isinstance(key, str) else None
+            if delimited is not None and isinstance(value, str):
+                redacted = _DELIMITED_ITEM_RE.sub(delimited, value)
+                if redacted != value:
                     stats.normalized += 1
-                out[key] = replacement
-            else:
+                out[key] = redacted
+                continue
+            replacement = replacement or delimited   # a real JSON list or a lone scalar: the usual handling
+            if replacement is None or isinstance(value, dict):
                 out[key] = redact_values_by_key(value, stats)
+            elif isinstance(value, list):
+                out[key] = [
+                    redact_values_by_key(item, stats)
+                    if isinstance(item, (dict, list))
+                    else _redact_scalar(item, replacement, stats)
+                    for item in value
+                ]
+            else:
+                out[key] = _redact_scalar(value, replacement, stats)
         return out
 
     if isinstance(node, list):
@@ -1610,7 +1757,14 @@ def process_file(
         ),
     )
     trimmed = trim_node(data, "", drop_patterns, drop_keys, stats)
-    trimmed = normalize_placeholder_repeats(trimmed, "", stats)
+    # Learn this trace's own usernames/employee ids so they are replaced wherever they appear.
+    _TRACE_IDENTITY_SUBS[:] = collect_trace_identities(trimmed)
+    try:
+        trimmed = normalize_placeholder_repeats(
+            trimmed, "", stats, normalize_keys=redact_mode != "sensitive-values"
+        )
+    finally:
+        _TRACE_IDENTITY_SUBS.clear()
     trimmed = compact_stringified_call_context(trimmed, "", stats)
     trimmed = redact_values_by_key(trimmed, stats)
     if redact_mode != "sensitive-values" and strip_empty_call_context:
@@ -1688,6 +1842,9 @@ def process_file(
     )
     if structure_note:
         summary += f" | {structure_note}"
+    if stats.keys_not_normalized:
+        # Count only: the keys themselves may hold the sensitive text.
+        summary += f" | keys-not-normalized={stats.keys_not_normalized} (key text may still be sensitive)"
     if sample_size > 0:
         summary += f" | sampled={stats.sampled_lists} lists / {stats.sampled_items} items (first {sample_size})"
         if sample_include_patterns:
